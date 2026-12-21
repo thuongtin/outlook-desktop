@@ -1,0 +1,106 @@
+# Outlook Desktop
+
+Ứng dụng desktop đa nền tảng (**macOS Apple Silicon** & **Windows x64**) viết bằng Rust với **GPUI** và **gpui-kit 1.1.0**, hỗ trợ quản lý, kiểm tra và tìm kiếm hàng loạt hộp thư Outlook / Hotmail / Microsoft 365 sử dụng public OAuth2 client của Mozilla Thunderbird (`9e5f94bc-e8a4-4e73-b8be-63364c29d753`).
+
+## Tải bản phát hành (Releases)
+
+Tải trực tiếp bản dựng sẵn tại [GitHub Releases](https://github.com/thuongtin/outlook-desktop/releases):
+
+- **macOS (Apple Silicon arm64)**: `Outlook-Desktop-v0.1.0-macos-arm64.zip` (đã ký mã với `Developer ID Application` và Hardened Runtime). Giải nén và kéo `Outlook Desktop.app` vào `/Applications`.
+- **Windows (x86_64)**: `Outlook-Desktop-v0.1.0-windows-x86_64.zip`. Giải nén và chạy `outlook-desktop.exe`.
+- Kiểm tra toàn vẹn tệp bằng `SHA256SUMS.txt` đi kèm bản phát hành.
+
+## Ảnh chụp màn hình
+
+| Quản lý tài khoản (DataTable ảo hóa + chọn nhiều dòng) | Nhập danh sách tài khoản |
+| --- | --- |
+| ![Accounts](docs/screenshots/01-accounts.png) | ![Import](docs/screenshots/02-import-dialog.png) |
+
+| Hộp thư & Đọc thư + Tự nhận diện OTP | Tìm kiếm cục bộ FTS5 & Máy chủ |
+| --- | --- |
+| ![Mailbox](docs/screenshots/03-mailbox.png) | ![Search](docs/screenshots/04-search.png) |
+
+| Cài đặt chu kỳ & Số luồng đồng thời |
+| --- |
+| ![Settings](docs/screenshots/05-settings.png) |
+
+## Tính năng chính
+
+- **Quản lý hàng chục nghìn tài khoản mượt mà**: bảng tài khoản ảo hóa (`gpui-kit` `DataTable`) hỗ trợ chọn nhiều dòng, sắp xếp theo cột, menu ngữ cảnh chuột phải, thao tác hàng loạt (Check / Sign Out / Delete) và 7 trạng thái đăng nhập (`Not logged in`, `Logging in`, `OK`, `Token expired`, `Locked / Verify`, `Rate limited`, `Error`).
+- **Nhập danh sách linh hoạt (có token và chưa có token)**:
+  - Hỗ trợ định dạng có sẵn refresh token (`email|password|refresh_token|client_id|alias` và các biến thể 4, 3, 2 cột) cùng thư mục nạp đè token đã xoay vòng `tokens/<email>.json`.
+  - Hỗ trợ định dạng chưa có token (`email`, `email|password`, `email:password`): nạp ở trạng thái `Not logged in`, sau đó bấm **Sign in** (trình duyệt hệ thống với PKCE S256 qua loopback `127.0.0.1:<port>`) hoặc **Device** (Device Code Flow).
+  - Mặc định **bỏ qua tài khoản đã tồn tại** để bảo vệ refresh token đã xoay vòng và **loại bỏ mật khẩu ngay khi nhập** (chỉ lưu mật khẩu mã hóa khi người dùng chủ động bật tùy chọn).
+- **Hỗ trợ song song Microsoft Graph và IMAP XOAUTH2**:
+  - Tự nhận diện giao thức từ `scope` / JWT `aud` sau khi refresh; mặc định dùng Microsoft Graph cho tài khoản đăng nhập mới, hoặc chuyển sang IMAP XOAUTH2 (`outlook.office365.com:993`, TLS) trong phần Cài đặt.
+  - Không gửi tham số `scope` khi gọi `grant_type=refresh_token` để tránh lỗi `invalid_grant` / `AADSTS70000`, đồng thời khóa refresh theo từng tài khoản và lưu nguyên tử token mới.
+- **Hộp thư chuẩn native và nhận diện OTP đa ngôn ngữ**:
+  - Bộ chọn tài khoản có ô tìm kiếm nhanh (hỗ trợ Unified Inbox và danh sách 10.000+ tài khoản), chuyển đổi thư mục đầy đủ (`Inbox`, `Junk Email`, `Sent Items`, ...).
+  - Tải MIME theo nhu cầu (giới hạn 20 MiB), lọc sạch HTML nguy hiểm (`<script>`, `<iframe>`, `<form>`, `javascript:`, event handler), chặn ảnh từ xa mặc định và tự động nhận diện mã OTP đa ngôn ngữ kèm nút **Copy Code**.
+- **Tìm kiếm cực nhanh**:
+  - Tìm kiếm tức thì cục bộ bằng **SQLite FTS5** (tích hợp sẵn qua `rusqlite` với feature `bundled`), hỗ trợ bỏ dấu tiếng Việt.
+  - Tìm kiếm trực tiếp trên máy chủ (Graph `$search` / IMAP `UID SEARCH`) theo yêu cầu và gộp kết quả vào bộ nhớ cục bộ.
+- **Kiểm tra định kỳ và giới hạn số luồng đồng thời**:
+  - Cấu hình chu kỳ tự kiểm tra (Tắt, 1, 2, 5, 10, 15, 30, 60 phút), tự giữ phiên token sống mỗi 24 giờ và giới hạn toàn cục số luồng mạng chạy song song (`1` đến `64`, mặc định `8`), thay đổi nóng không cần khởi động lại.
+  - Backoff lũy thừa theo từng tài khoản, tôn trọng `Retry-After` khi bị giới hạn 429.
+- **Bảo mật dữ liệu tại chỗ**:
+  - **macOS**: Master DEK 256-bit lưu trong **macOS Keychain** (`com.thuongtin.outlook-desktop` / `vault-master-dek`, không đồng bộ iCloud); cơ sở dữ liệu tại `~/Library/Application Support/OutlookDesktop/mailbox.db` (quyền `0600`).
+  - **Windows**: Master DEK 256-bit bảo vệ bằng **Windows DPAPI** (`CryptProtectData` gắn entropy theo dịch vụ/tài khoản tại `%LOCALAPPDATA%\OutlookDesktop\vault.dpapi`); cơ sở dữ liệu tại `%LOCALAPPDATA%\OutlookDesktop\mailbox.db`.
+  - Toàn bộ refresh token, access token và mật khẩu (nếu chọn lưu) đều được mã hóa **AES-256-GCM** với AAD riêng theo từng email. Không ghi log dữ liệu nhạy cảm; chức năng xuất CSV luôn ẩn toàn bộ bí mật.
+
+## Biên dịch từ mã nguồn
+
+### Yêu cầu môi trường
+
+- Rust toolchain (`rustup`, Rust 1.89+, edition `2024`)
+- **macOS**: macOS 14+ (Apple Silicon `arm64`)
+- **Windows**: Windows 10/11 x64 với MSVC Build Tools (Visual Studio C++ workload)
+
+### Kiểm tra và chạy thử
+
+```bash
+# Kiểm tra định dạng mã nguồn
+cargo fmt --all -- --check
+
+# Kiểm tra clippy nghiêm ngặt
+cargo clippy --workspace --all-targets -- -D warnings
+
+# Chạy toàn bộ unit test và property test
+cargo test --workspace
+
+# Chạy ứng dụng
+cargo run --release --bin outlook-desktop
+```
+
+Các cờ dòng lệnh dùng cho thử nghiệm cô lập (không chạm Keychain/DPAPI hay dữ liệu thật):
+
+```bash
+cargo run --bin outlook-desktop -- --test-vault --demo-seed --tab accounts
+cargo run --bin outlook-desktop -- --db /tmp/test-outlook.db --test-vault
+```
+
+### Đóng gói phát hành
+
+- **macOS** (yêu cầu chứng chỉ `Developer ID Application`):
+  ```bash
+  ./scripts/package-macos.sh
+  ```
+- **Windows** (PowerShell):
+  ```powershell
+  .\scripts\package-windows.ps1 -Version "0.1.0"
+  ```
+
+## Kiến trúc mã nguồn
+
+Xem chi tiết thiết kế tại [docs/DESIGN.md](docs/DESIGN.md).
+
+- `crates/outlook-core`: mô hình dữ liệu, bộ phân tích import, máy trạng thái đăng nhập 7 trạng thái, nhận diện OTP đa ngôn ngữ, `SecretString` tự xóa bộ nhớ.
+- `crates/outlook-store`: lưu trữ SQLite + FTS5 qua `rusqlite` (`bundled`), mã hóa AES-256-GCM gắn macOS Keychain / Windows DPAPI.
+- `crates/outlook-auth`: OAuth2 Thunderbird (refresh không scope, loopback PKCE S256, Device Code Flow, phân loại `AADSTS`).
+- `crates/outlook-mail`: tầng giao thức kép Microsoft Graph và IMAP XOAUTH2, giải mã MIME và lọc HTML an toàn.
+- `crates/outlook-scheduler`: bộ giới hạn luồng đồng thời động, khóa chống trùng theo tài khoản, lịch kiểm tra định kỳ và backoff.
+- `crates/outlook-app`: giao diện native GPUI + `gpui-kit 1.1.0`.
+
+## Giấy phép
+
+Phát hành theo giấy phép [MIT](LICENSE).

@@ -1,0 +1,75 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/outlook-core",
+    "crates/outlook-store",
+    "crates/outlook-auth",
+    "crates/outlook-mail",
+    "crates/outlook-scheduler",
+    "crates/outlook-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+outlook-core = { path = "crates/outlook-core" }
+outlook-store = { path = "crates/outlook-store" }
+outlook-auth = { path = "crates/outlook-auth" }
+outlook-mail = { path = "crates/outlook-mail" }
+outlook-scheduler = { path = "crates/outlook-scheduler" }
+
+aes-gcm = "0.10.3"
+ammonia = "4.2"
+anyhow = "1"
+async-trait = "0.1"
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+getrandom = "0.3"
+gpui-kit = "1.1.0"
+mail-parser = "1.0"
+proptest = "1.12"
+rand = "0.9"
+regex = "1.11"
+reqwest = { version = "0.12", default-features = false, features = [
+    "charset",
+    "http2",
+    "json",
+    "macos-system-configuration",
+    "rustls-tls-native-roots",
+] }
+rfd = "0.18"
+rusqlite = { version = "0.44", features = ["bundled"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-native-certs = "0.8"
+security-framework = "3.7"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+tempfile = "3.19"
+thiserror = "2.0"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+unicode-normalization = "0.1"
+url = "2.5"
+wiremock = "0.6"
+zeroize = { version = "1.9", features = ["derive"] }
+
+[profile.dev]
+debug = "limited"
+split-debuginfo = "unpacked"
+
+[profile.dev.package]
+resvg = { opt-level = 3 }
+taffy = { opt-level = 3 }
+ttf-parser = { opt-level = 3 }
+gpui = { opt-level = 3 }
+gpui_platform = { opt-level = 3 }
+gpui_platform_apple = { opt-level = 3 }
+
+[profile.release]
+strip = "symbols"
+lto = "thin"
