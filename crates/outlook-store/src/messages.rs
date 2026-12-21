@@ -1,8 +1,9 @@
 use outlook_core::{
-    AttachmentMeta, EmailAddress, Folder, MessageDetail, MessageSummary, SearchQuery, search_key,
+    AttachmentMeta, EmailAddress, Folder, MessageDetail, MessageSummary, search_key,
 };
 use rusqlite::{OptionalExtension, params};
 
+use crate::schema::{index_message_recipients_conn, upsert_contact_conn};
 use crate::store::{Store, StoreError};
 
 #[derive(Debug, Clone)]
@@ -200,6 +201,18 @@ impl Store {
             ],
         )?;
         if inserted > 0 {
+            let msg_id = conn.last_insert_rowid();
+            upsert_contact_conn(
+                &conn,
+                &m.sender_email,
+                &m.sender_name,
+                "sender",
+                m.received_at,
+                1,
+            )?;
+            let mut all_rcpts = m.to_recipients.clone();
+            all_rcpts.extend(m.cc_recipients.iter().cloned());
+            index_message_recipients_conn(&conn, msg_id, &all_rcpts, m.received_at)?;
             return Ok(true);
         }
 
@@ -238,7 +251,55 @@ impl Store {
                 i32::from(preserve_existing_folder)
             ],
         )?;
+        upsert_contact_conn(
+            &conn,
+            &m.sender_email,
+            &m.sender_name,
+            "sender",
+            m.received_at,
+            0,
+        )?;
+        if let Some(msg_id) = conn
+            .query_row(
+                "SELECT id FROM messages WHERE account_id = ?1 AND remote_id = ?2",
+                params![m.account_id, m.remote_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+        {
+            let mut all_rcpts = m.to_recipients.clone();
+            all_rcpts.extend(m.cc_recipients.iter().cloned());
+            if !all_rcpts.is_empty() {
+                index_message_recipients_conn(&conn, msg_id, &all_rcpts, m.received_at)?;
+            }
+        }
         Ok(false)
+    }
+
+    /// Checks whether this alternate remote ID represents a message already in the cache.
+    pub fn has_earlier_message_copy(
+        &self,
+        account_id: i64,
+        remote_id: &str,
+        internet_message_id: &str,
+    ) -> Result<bool, StoreError> {
+        let internet_message_id = internet_message_id.trim();
+        if internet_message_id.is_empty() {
+            return Ok(false);
+        }
+        self.writer_conn()
+            .query_row(
+                "SELECT EXISTS (
+                     SELECT 1 FROM messages
+                     WHERE account_id = ?1
+                       AND TRIM(internet_message_id) <> ''
+                       AND TRIM(internet_message_id) = ?3
+                       AND id < (SELECT id FROM messages WHERE account_id = ?1 AND remote_id = ?2)
+                 )",
+                params![account_id, remote_id, internet_message_id],
+                |row| row.get(0),
+            )
+            .map_err(Into::into)
     }
 
     pub fn update_message_body(&self, input: &UpdateMessageBodyInput) -> Result<(), StoreError> {
@@ -247,12 +308,17 @@ impl Store {
         let cc_json = serde_json::to_string(&input.cc_recipients).unwrap_or_else(|_| "[]".into());
         let att_json = serde_json::to_string(&input.attachments).unwrap_or_else(|_| "[]".into());
 
-        let (subject, sender_name, sender_email, snippet): (String, String, String, String) = conn
-            .query_row(
-                "SELECT subject, sender_name, sender_email, snippet FROM messages WHERE id = ?1",
-                params![input.message_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )?;
+        let (subject, sender_name, sender_email, snippet, received_at): (
+            String,
+            String,
+            String,
+            String,
+            i64,
+        ) = conn.query_row(
+            "SELECT subject, sender_name, sender_email, snippet, received_at FROM messages WHERE id = ?1",
+            params![input.message_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )?;
         let folded = search_key(&[
             &subject,
             &sender_name,
@@ -293,6 +359,11 @@ impl Store {
                 input.message_id
             ],
         )?;
+        let mut all_rcpts = input.to_recipients.clone();
+        all_rcpts.extend(input.cc_recipients.iter().cloned());
+        if !all_rcpts.is_empty() {
+            index_message_recipients_conn(&conn, input.message_id, &all_rcpts, received_at)?;
+        }
         Ok(())
     }
 
@@ -370,74 +441,6 @@ impl Store {
         )
         .optional()
         .map_err(Into::into)
-    }
-
-    /// Full-text search powered by bundled SQLite FTS5 (`messages_fts`) with diacritic folding.
-    pub fn search_messages_fts(
-        &self,
-        query: &SearchQuery,
-    ) -> Result<Vec<MessageSummary>, StoreError> {
-        let conn = self.reader_conn();
-        let limit = if query.limit == 0 {
-            100
-        } else {
-            query.limit.clamp(1, 500)
-        } as i64;
-        let fts_expr = build_fts_query(&query.text);
-
-        let mut sql = String::new();
-        let mut bind: Vec<rusqlite::types::Value> = Vec::new();
-        if let Some(expr) = fts_expr {
-            sql.push_str(
-                r#"SELECT m.id, m.account_id, a.email, m.folder_id, m.remote_id, m.internet_message_id,
-                          m.received_at, m.first_seen_at, m.subject, m.sender_name, m.sender_email,
-                          m.snippet, m.otp_code, m.priority, m.is_read, m.has_attachments,
-                          m.size_bytes, m.body_text IS NOT NULL OR m.body_html_sanitized IS NOT NULL
-                   FROM messages_fts f
-                   JOIN messages m ON m.id = f.rowid
-                   JOIN accounts a ON a.id = m.account_id
-                   WHERE messages_fts MATCH ?"#,
-            );
-            bind.push(expr.into());
-        } else {
-            sql.push_str(
-                r#"SELECT m.id, m.account_id, a.email, m.folder_id, m.remote_id, m.internet_message_id,
-                          m.received_at, m.first_seen_at, m.subject, m.sender_name, m.sender_email,
-                          m.snippet, m.otp_code, m.priority, m.is_read, m.has_attachments,
-                          m.size_bytes, m.body_text IS NOT NULL OR m.body_html_sanitized IS NOT NULL
-                   FROM messages m
-                   JOIN accounts a ON a.id = m.account_id
-                   WHERE 1=1"#,
-            );
-        }
-
-        if let Some(aid) = query.account_id {
-            sql.push_str(" AND m.account_id = ?");
-            bind.push(aid.into());
-        }
-        if let Some(fid) = query.folder_id {
-            sql.push_str(" AND m.folder_id = ?");
-            bind.push(fid.into());
-        }
-        if query.otp_only {
-            sql.push_str(" AND (m.otp_code IS NOT NULL OR m.priority = 'high')");
-        }
-        if query.unread_only {
-            sql.push_str(" AND m.is_read = 0");
-        }
-        if query.has_attachments {
-            sql.push_str(" AND m.has_attachments = 1");
-        }
-        sql.push_str(" ORDER BY m.received_at DESC, m.id DESC LIMIT ?");
-        bind.push(limit.into());
-
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(bind), map_message_summary_row)?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
-        }
-        Ok(out)
     }
 
     /// Loads stored message summaries for an explicit list of `(account_id, remote_id)` hits,
@@ -518,27 +521,7 @@ impl Store {
     }
 }
 
-fn build_fts_query(raw: &str) -> Option<String> {
-    let folded = search_key(&[raw]);
-    // Split on non-alphanumeric separators (hyphens, dots, @, etc.) to match SQLite's
-    // unicode61 tokenizer boundaries rather than concatenating adjacent words.
-    let separated: String = folded
-        .chars()
-        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
-        .collect();
-    let tokens: Vec<String> = separated
-        .split_whitespace()
-        .filter(|tok| !tok.is_empty())
-        .map(|tok| format!("\"{}\"*", tok.replace('"', "")))
-        .collect();
-    if tokens.is_empty() {
-        None
-    } else {
-        Some(tokens.join(" AND "))
-    }
-}
-
-fn map_message_summary_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessageSummary> {
+pub(crate) fn map_message_summary_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessageSummary> {
     Ok(MessageSummary {
         id: r.get(0)?,
         account_id: r.get(1)?,

@@ -382,7 +382,19 @@ async fn server_search_preserves_hits_matching_outside_cached_snippet() {
         .get_account_by_email("s@outlook.com")
         .unwrap()
         .unwrap();
-    let _ = scheduler.check_account(acct.id, 10_000).await;
+    let mut events = scheduler.subscribe();
+    scheduler.check_account(acct.id, 10_000).await.unwrap();
+    let single = std::iter::from_fn(|| events.try_recv().ok())
+        .find_map(|event| match event {
+            SchedulerEvent::AccountChecked(summary) => Some(summary),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(single.new_message_notices.len(), 1);
+    assert_eq!(
+        single.new_message_notices[0].otp_code.as_deref(),
+        Some("123456")
+    );
     let inbox_folder = store
         .get_folder_by_remote_id(acct.id, "AAMkRealGraphInboxId")
         .unwrap()
@@ -620,6 +632,26 @@ async fn sync_folder_populates_non_inbox_folder_messages() {
         },
     ));
     let scheduler = MailScheduler::new(store.clone(), engine, 2);
+
+    let mut events = scheduler.subscribe();
+    scheduler.check_accounts(vec![acct.id, acct.id]).await;
+    let first: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+    assert!(
+        !first
+            .iter()
+            .any(|event| matches!(event, SchedulerEvent::AccountChecked(_)))
+    );
+    assert!(first.iter().any(|event| matches!(
+        event,
+        SchedulerEvent::BatchFinished { notices, .. } if notices.len() == 1
+    )));
+    scheduler.check_all_accounts(true, 2_000).await;
+    assert!(
+        std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(
+            event,
+            SchedulerEvent::BatchFinished { notices, .. } if notices.is_empty()
+        ))
+    );
 
     let inserted = scheduler.sync_folder(acct.id, junk_id).await.unwrap();
     assert_eq!(inserted, 1);

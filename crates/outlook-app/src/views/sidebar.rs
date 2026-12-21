@@ -3,6 +3,8 @@ use gpui_kit::component::*;
 use gpui_kit::*;
 use outlook_core::AccountStatus;
 
+use crate::keybindings::primary_mod_label;
+use crate::palette::PaletteMode;
 use crate::state::{NavTab, OutlookAppView};
 
 pub fn render_sidebar(view: &OutlookAppView, cx: &mut Context<OutlookAppView>) -> AnyElement {
@@ -201,7 +203,39 @@ pub fn render_sidebar(view: &OutlookAppView, cx: &mut Context<OutlookAppView>) -
                             "Settings",
                             None,
                             NavTab::Settings,
-                        )),
+                        ))
+                        .child(
+                            div()
+                                .id("sidebar-cmd-k")
+                                .mt_1p5()
+                                .h_flex()
+                                .items_center()
+                                .justify_between()
+                                .w_full()
+                                .px_2p5()
+                                .py_1()
+                                .rounded_md()
+                                .bg(card_bg)
+                                .border_1()
+                                .border_color(border)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(hover_bg))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_command_palette(PaletteMode::All, window, cx);
+                                }))
+                                .child(div().text_xs().text_color(muted).child("Quick Command..."))
+                                .child(
+                                    div()
+                                        .px_1()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(sidebar_bg)
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(muted)
+                                        .child(primary_mod_label("K")),
+                                ),
+                        ),
                 )
                 .child(div().h(px(1.)).w_full().bg(border))
                 .child(

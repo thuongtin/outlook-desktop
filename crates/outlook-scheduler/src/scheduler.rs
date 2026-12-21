@@ -3,7 +3,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use outlook_core::{Account, AccountStateSnapshot, CheckSummary, is_auto_poll_eligible};
+use outlook_core::{
+    Account, AccountStateSnapshot, CheckSummary, NewMessageNotice, is_auto_poll_eligible,
+};
 use outlook_store::Store;
 use tokio::sync::{broadcast, watch};
 
@@ -20,11 +22,13 @@ pub enum SchedulerEvent {
         in_flight_accounts: usize,
     },
     AccountChecked(CheckSummary),
+    BatchAccountChecked,
     BatchFinished {
         ok: usize,
         failed: usize,
         new_messages: usize,
         new_otps: Vec<String>,
+        notices: Vec<NewMessageNotice>,
     },
     KeepaliveFinished {
         refreshed: usize,
@@ -136,8 +140,7 @@ impl MailScheduler {
         let Ok(accounts) = self.store.list_accounts() else {
             return Vec::new();
         };
-        let top = self.store.load_settings().map(|s| s.sync_top).unwrap_or(25);
-        let selected: Vec<Account> = accounts
+        let selected: Vec<i64> = accounts
             .into_iter()
             .filter(|a| {
                 if manual {
@@ -146,25 +149,32 @@ impl MailScheduler {
                     is_auto_poll_eligible(&snapshot_of(a), a.enabled, now_ms)
                 }
             })
+            .map(|account| account.id)
             .collect();
+        self.check_accounts(selected).await
+    }
 
+    pub async fn check_accounts(&self, selected: Vec<i64>) -> Vec<CheckSummary> {
+        let top = self.store.load_settings().map(|s| s.sync_top).unwrap_or(25);
         let mut handles = Vec::with_capacity(selected.len());
-        for acct in selected {
+        let mut unique = HashSet::new();
+        for account_id in selected.into_iter().filter(|id| unique.insert(*id)) {
             let sched = self.clone();
             handles.push(tokio::spawn(async move {
-                if !sched.try_claim_account(acct.id) {
+                if !sched.try_claim_account(account_id) {
                     return None;
                 }
                 let permit = sched.limiter.acquire().await;
                 sched.emit_progress();
                 // Obtain a fresh timestamp once this account actually starts executing.
                 let exec_now_ms = (sched.clock)();
-                let summary = sched.engine.sync_account(acct.id, top, exec_now_ms).await;
+                let summary = sched
+                    .engine
+                    .sync_account(account_id, top, exec_now_ms)
+                    .await;
                 drop(permit);
-                sched.release_account(acct.id);
-                let _ = sched
-                    .events
-                    .send(SchedulerEvent::AccountChecked(summary.clone()));
+                sched.release_account(account_id);
+                let _ = sched.events.send(SchedulerEvent::BatchAccountChecked);
                 sched.emit_progress();
                 Some(summary)
             }));
@@ -193,6 +203,10 @@ impl MailScheduler {
             failed,
             new_messages,
             new_otps,
+            notices: results
+                .iter()
+                .flat_map(|r| r.new_message_notices.iter().cloned())
+                .collect(),
         });
         results
     }

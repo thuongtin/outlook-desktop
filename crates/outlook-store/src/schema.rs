@@ -84,6 +84,9 @@ CREATE INDEX IF NOT EXISTS idx_messages_folder_received
   ON messages (folder_id, received_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_messages_received
   ON messages (received_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_messages_internet_identity
+  ON messages (account_id, TRIM(internet_message_id), id)
+  WHERE TRIM(internet_message_id) <> '';
 CREATE INDEX IF NOT EXISTS idx_messages_otp
   ON messages (otp_code) WHERE otp_code IS NOT NULL;
 
@@ -138,7 +141,62 @@ CREATE TABLE IF NOT EXISTS settings (
   value TEXT NOT NULL
 );
 
-INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', '1');
+INSERT OR IGNORE INTO schema_meta (key, value) VALUES ('schema_version', '1');
+"#;
+
+const SCHEMA_V2: &str = r#"
+CREATE TABLE IF NOT EXISTS contact_index (
+  email         TEXT NOT NULL COLLATE NOCASE,
+  display_name  TEXT NOT NULL DEFAULT '',
+  role          TEXT NOT NULL,
+  message_count INTEGER NOT NULL DEFAULT 1,
+  last_seen_at  INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (email, role)
+);
+
+CREATE INDEX IF NOT EXISTS idx_contact_index_role_email
+  ON contact_index (role, email COLLATE NOCASE);
+CREATE INDEX IF NOT EXISTS idx_contact_index_role_name
+  ON contact_index (role, display_name COLLATE NOCASE);
+CREATE INDEX IF NOT EXISTS idx_contact_index_role_rank
+  ON contact_index (role, message_count DESC, last_seen_at DESC);
+
+CREATE TABLE IF NOT EXISTS message_recipients (
+  message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+  email      TEXT NOT NULL COLLATE NOCASE,
+  name       TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (message_id, email)
+);
+
+CREATE INDEX IF NOT EXISTS idx_message_recipients_email
+  ON message_recipients (email COLLATE NOCASE, message_id);
+CREATE INDEX IF NOT EXISTS idx_message_recipients_name
+  ON message_recipients (name COLLATE NOCASE, message_id);
+
+CREATE TABLE IF NOT EXISTS recent_searches (
+  query      TEXT PRIMARY KEY,
+  used_count INTEGER NOT NULL DEFAULT 1,
+  last_used  INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_recent_searches_last_used
+  ON recent_searches (last_used DESC);
+
+CREATE TABLE IF NOT EXISTS palette_recents (
+  item_key   TEXT PRIMARY KEY,
+  used_count INTEGER NOT NULL DEFAULT 1,
+  last_used  INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_palette_recents_last_used
+  ON palette_recents (last_used DESC);
+
+CREATE INDEX IF NOT EXISTS idx_messages_sender_email
+  ON messages (sender_email COLLATE NOCASE, received_at DESC);
+CREATE INDEX IF NOT EXISTS idx_messages_unread_received
+  ON messages (is_read, received_at DESC) WHERE is_read = 0;
+CREATE INDEX IF NOT EXISTS idx_messages_attachments_received
+  ON messages (has_attachments, received_at DESC) WHERE has_attachments = 1;
 "#;
 
 pub fn configure_connection(conn: &Connection, is_file_backed: bool) -> rusqlite::Result<()> {
@@ -153,6 +211,163 @@ pub fn configure_connection(conn: &Connection, is_file_backed: bool) -> rusqlite
 
 pub fn run_migrations(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(SCHEMA_V1)?;
+    let version: i64 = conn
+        .query_row(
+            "SELECT CAST(value AS INTEGER) FROM schema_meta WHERE key = 'schema_version'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(1);
+
+    conn.execute_batch(SCHEMA_V2)?;
+    if version < 2 {
+        backfill_v2_contacts(conn)?;
+        conn.execute(
+            "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', '2')",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
+fn backfill_v2_contacts(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute(
+        r#"INSERT INTO contact_index (email, display_name, role, message_count, last_seen_at)
+           SELECT LOWER(TRIM(sender_email)) AS email,
+                  MAX(sender_name) AS display_name,
+                  'sender' AS role,
+                  COUNT(*) AS message_count,
+                  MAX(received_at) AS last_seen_at
+           FROM messages
+           WHERE TRIM(sender_email) != ''
+           GROUP BY LOWER(TRIM(sender_email))
+           ON CONFLICT(email, role) DO UPDATE SET
+             display_name = CASE WHEN excluded.display_name != '' THEN excluded.display_name ELSE contact_index.display_name END,
+             message_count = MAX(contact_index.message_count, excluded.message_count),
+             last_seen_at = MAX(contact_index.last_seen_at, excluded.last_seen_at)"#,
+        [],
+    )?;
+
+    let mut stmt = conn.prepare(
+        "SELECT id, received_at, to_recipients_json, cc_recipients_json FROM messages WHERE to_recipients_json != '[]' OR cc_recipients_json != '[]'",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+        ))
+    })?;
+    let mut to_backfill = Vec::new();
+    for row in rows {
+        to_backfill.push(row?);
+    }
+    drop(stmt);
+
+    for (msg_id, received_at, to_json, cc_json) in to_backfill {
+        let mut addrs: Vec<outlook_core::EmailAddress> =
+            serde_json::from_str(&to_json).unwrap_or_default();
+        let cc: Vec<outlook_core::EmailAddress> =
+            serde_json::from_str(&cc_json).unwrap_or_default();
+        addrs.extend(cc);
+        index_message_recipients_conn(conn, msg_id, &addrs, received_at)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn upsert_contact_conn(
+    conn: &Connection,
+    email: &str,
+    display_name: &str,
+    role: &str,
+    seen_at: i64,
+    delta_count: i64,
+) -> rusqlite::Result<()> {
+    let normalized = email.trim().to_ascii_lowercase();
+    if normalized.is_empty() {
+        return Ok(());
+    }
+    let clean_name = display_name.trim();
+    conn.execute(
+        r#"INSERT INTO contact_index (email, display_name, role, message_count, last_seen_at)
+           VALUES (?1, ?2, ?3, MAX(1, ?4), ?5)
+           ON CONFLICT(email, role) DO UPDATE SET
+             display_name = CASE
+               WHEN excluded.display_name != '' THEN excluded.display_name
+               ELSE contact_index.display_name
+             END,
+             message_count = contact_index.message_count + ?4,
+             last_seen_at = MAX(contact_index.last_seen_at, excluded.last_seen_at)"#,
+        rusqlite::params![normalized, clean_name, role, delta_count, seen_at],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn rebuild_contact_index_conn(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM contact_index", [])?;
+    conn.execute(
+        r#"INSERT INTO contact_index (email, display_name, role, message_count, last_seen_at)
+           SELECT LOWER(TRIM(sender_email)) AS email,
+                  MAX(TRIM(sender_name)) AS display_name,
+                  'sender' AS role,
+                  COUNT(*) AS message_count,
+                  MAX(received_at) AS last_seen_at
+           FROM messages
+           WHERE TRIM(sender_email) != ''
+           GROUP BY LOWER(TRIM(sender_email))"#,
+        [],
+    )?;
+    conn.execute(
+        r#"INSERT INTO contact_index (email, display_name, role, message_count, last_seen_at)
+           SELECT LOWER(TRIM(mr.email)) AS email,
+                  MAX(TRIM(mr.name)) AS display_name,
+                  'recipient' AS role,
+                  COUNT(*) AS message_count,
+                  MAX(m.received_at) AS last_seen_at
+           FROM message_recipients mr
+           JOIN messages m ON m.id = mr.message_id
+           WHERE TRIM(mr.email) != ''
+           GROUP BY LOWER(TRIM(mr.email))"#,
+        [],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn index_message_recipients_conn(
+    conn: &Connection,
+    message_id: i64,
+    recipients: &[outlook_core::EmailAddress],
+    seen_at: i64,
+) -> rusqlite::Result<()> {
+    for addr in recipients {
+        let normalized = addr.address.trim().to_ascii_lowercase();
+        if normalized.is_empty() {
+            continue;
+        }
+        let clean_name = addr.name.trim();
+        let inserted = conn.execute(
+            r#"INSERT OR IGNORE INTO message_recipients (message_id, email, name)
+               VALUES (?1, ?2, ?3)"#,
+            rusqlite::params![message_id, normalized, clean_name],
+        )?;
+        if inserted == 0 && !clean_name.is_empty() {
+            conn.execute(
+                r#"UPDATE message_recipients
+                   SET name = ?3
+                   WHERE message_id = ?1 AND email = ?2 AND name = ''"#,
+                rusqlite::params![message_id, normalized, clean_name],
+            )?;
+        }
+        upsert_contact_conn(
+            conn,
+            &normalized,
+            clean_name,
+            "recipient",
+            seen_at,
+            i64::from(inserted > 0),
+        )?;
+    }
     Ok(())
 }
 

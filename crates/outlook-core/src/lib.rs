@@ -1,18 +1,27 @@
+pub mod fuzzy;
 pub mod import;
 pub mod model;
 pub mod otp;
+pub mod search_query;
 pub mod secret;
 pub mod state_machine;
 
+pub use fuzzy::{FuzzyMatch, fuzzy_match};
 pub use import::{
     ImportLineFormat, ImportParseError, ImportParseResult, ParsedImportAccount,
     apply_token_overrides, parse_import_text,
 };
 pub use model::{
     Account, AccountStatus, AppSettings, AttachmentMeta, CheckSummary, EmailAddress, Folder,
-    MessageDetail, MessageSummary, ProtocolKind, SearchQuery, THUNDERBIRD_CLIENT_ID,
+    MessageDetail, MessageSummary, NewMessageNotice, ProtocolKind, SearchQuery,
+    THUNDERBIRD_CLIENT_ID,
 };
 pub use otp::{OtpPriority, OtpResult, detect_otp, fold, search_key, sign_in_subject};
+pub use search_query::{
+    ALL_QUERY_OPERATORS, CompletionContext, CompletionKind, DateBound, ParsedSearchQuery,
+    QueryOperatorKind, QueryOperatorSpec, apply_completion, extract_completion_context,
+    has_query_operators, parse_search_query,
+};
 pub use secret::{SecretString, redact_secrets_in_text};
 pub use state_machine::{
     AccountEvent, AccountStateSnapshot, AccountTransition, apply_transition, compute_backoff_ms,

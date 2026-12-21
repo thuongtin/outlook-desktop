@@ -111,8 +111,9 @@ impl KeyProvider for InMemoryKeyProvider {
     }
 }
 
-/// Stores a single 32-byte master DEK in macOS Keychain with
-/// `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`.
+/// Stores a single 32-byte master DEK in the local macOS login Keychain
+/// (non-synchronizable, plain generic password without `kSecAttrAccessControl`)
+/// or Windows DPAPI (`%LOCALAPPDATA%\OutlookDesktop\vault*.dpapi`).
 #[derive(Debug, Clone)]
 pub struct KeychainKeyProvider {
     service: String,
@@ -137,37 +138,135 @@ impl KeychainKeyProvider {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyStoreRead {
+    Found([u8; KEY_BYTES]),
+    NotFound,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyStoreAdd {
+    Added,
+    Duplicate,
+}
+
+fn load_or_create_with_ops<R, A>(mut read_key: R, mut add_key: A) -> Result<MasterKey, VaultError>
+where
+    R: FnMut() -> Result<KeyStoreRead, VaultError>,
+    A: FnMut(&MasterKey) -> Result<KeyStoreAdd, VaultError>,
+{
+    if let KeyStoreRead::Found(bytes) = read_key()? {
+        return Ok(MasterKey(bytes));
+    }
+    let created = MasterKey::generate()?;
+    match add_key(&created)? {
+        KeyStoreAdd::Added => Ok(created),
+        KeyStoreAdd::Duplicate => match read_key()? {
+            KeyStoreRead::Found(bytes) => Ok(MasterKey(bytes)),
+            KeyStoreRead::NotFound => Err(VaultError::Keychain(
+                "duplicate key reported but subsequent read found no item".into(),
+            )),
+        },
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl KeychainKeyProvider {
+    fn read_existing_macos(&self) -> Result<KeyStoreRead, VaultError> {
+        use security_framework::passwords::{PasswordOptions, generic_password};
+
+        let mut lookup = PasswordOptions::new_generic_password(&self.service, &self.account);
+        lookup.set_access_synchronized(Some(false));
+        match generic_password(lookup) {
+            Ok(bytes) => {
+                let key = MasterKey::from_slice(&bytes)?;
+                Ok(KeyStoreRead::Found(*key.as_bytes()))
+            }
+            // errSecItemNotFound is -25300 on macOS Security.framework.
+            Err(err) if err.code() == -25300 => Ok(KeyStoreRead::NotFound),
+            Err(err) => Err(VaultError::Keychain(format!("OSStatus {}", err.code()))),
+        }
+    }
+
+    fn add_new_macos(&self, key: &MasterKey) -> Result<KeyStoreAdd, VaultError> {
+        use security_framework::os::macos::keychain::SecKeychain;
+
+        let keychain = SecKeychain::default().map_err(|err| {
+            VaultError::Keychain(format!("default keychain OSStatus {}", err.code()))
+        })?;
+        match keychain.add_generic_password(&self.service, &self.account, key.as_bytes()) {
+            Ok(()) => Ok(KeyStoreAdd::Added),
+            // errSecDuplicateItem is -25299: another process created the key concurrently.
+            // Never overwrite an existing master key that may encrypt existing database rows.
+            Err(err) if err.code() == -25299 => Ok(KeyStoreAdd::Duplicate),
+            Err(err) => Err(VaultError::Keychain(format!(
+                "store failed OSStatus {}",
+                err.code()
+            ))),
+        }
+    }
+
+    pub fn delete_key(&self) -> Result<(), VaultError> {
+        use security_framework::passwords::{PasswordOptions, delete_generic_password_options};
+
+        let mut opts = PasswordOptions::new_generic_password(&self.service, &self.account);
+        opts.set_access_synchronized(Some(false));
+        match delete_generic_password_options(opts) {
+            Ok(()) => Ok(()),
+            Err(err) if err.code() == -25300 => Ok(()),
+            Err(err) => Err(VaultError::Keychain(format!(
+                "delete failed OSStatus {}",
+                err.code()
+            ))),
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 impl KeyProvider for KeychainKeyProvider {
     fn load_or_create_key(&self) -> Result<MasterKey, VaultError> {
-        use security_framework::passwords::{
-            PasswordOptions, generic_password, set_generic_password_options,
-        };
-        use security_framework::passwords_options::AccessControlOptions;
-
-        let lookup = PasswordOptions::new_generic_password(&self.service, &self.account);
-        match generic_password(lookup) {
-            Ok(bytes) => return MasterKey::from_slice(&bytes),
-            Err(err) => {
-                // errSecItemNotFound is -25300 on macOS Security.framework.
-                if err.code() != -25300 {
-                    return Err(VaultError::Keychain(format!("OSStatus {}", err.code())));
-                }
-            }
-        }
-
-        let created = MasterKey::generate()?;
-        let mut store_opts = PasswordOptions::new_generic_password(&self.service, &self.account);
-        store_opts.set_access_control_options(AccessControlOptions::empty());
-        store_opts.set_access_synchronized(Some(false));
-        store_opts.set_label("Outlook Desktop Vault Master Key");
-        set_generic_password_options(created.as_bytes(), store_opts)
-            .map_err(|err| VaultError::Keychain(format!("store failed OSStatus {}", err.code())))?;
-        Ok(created)
+        load_or_create_with_ops(|| self.read_existing_macos(), |key| self.add_new_macos(key))
     }
 
     fn provider_label(&self) -> &'static str {
         "macOS Keychain Master DEK (AES-256-GCM)"
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl KeychainKeyProvider {
+    fn dpapi_key_path(
+        &self,
+    ) -> Result<(std::path::PathBuf, std::path::PathBuf, Vec<u8>), VaultError> {
+        let base = std::env::var_os("LOCALAPPDATA")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        let dir = base.join("OutlookDesktop");
+        let entropy = format!("{}:{}", self.service, self.account).into_bytes();
+        let key_filename = if self.service == KEYCHAIN_SERVICE && self.account == KEYCHAIN_ACCOUNT {
+            "vault.dpapi".to_owned()
+        } else {
+            let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+            for b in &entropy {
+                hash ^= u64::from(*b);
+                hash = hash.wrapping_mul(0x0100_0000_01b3);
+            }
+            format!("vault-{hash:016x}.dpapi")
+        };
+        let key_path = dir.join(key_filename);
+        Ok((dir, key_path, entropy))
+    }
+
+    pub fn delete_key(&self) -> Result<(), VaultError> {
+        let (_, key_path, _) = self.dpapi_key_path()?;
+        match std::fs::remove_file(&key_path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(VaultError::Keychain(format!(
+                "failed to delete DPAPI key: {e}"
+            ))),
+        }
     }
 }
 
@@ -180,33 +279,16 @@ impl KeyProvider for KeychainKeyProvider {
             CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
         };
 
-        let base = std::env::var_os("LOCALAPPDATA")
-            .or_else(|| std::env::var_os("USERPROFILE"))
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."));
-        let dir = base.join("OutlookDesktop");
+        let (dir, key_path, mut entropy) = self.dpapi_key_path()?;
         std::fs::create_dir_all(&dir)
             .map_err(|e| VaultError::Keychain(format!("failed to create vault dir: {e}")))?;
 
-        let mut entropy = format!("{}:{}", self.service, self.account).into_bytes();
         let entropy_len = u32::try_from(entropy.len())
             .map_err(|_| VaultError::Keychain("DPAPI entropy too large".into()))?;
         let entropy_blob = CRYPT_INTEGER_BLOB {
             cbData: entropy_len,
             pbData: entropy.as_mut_ptr(),
         };
-
-        let key_filename = if self.service == KEYCHAIN_SERVICE && self.account == KEYCHAIN_ACCOUNT {
-            "vault.dpapi".to_owned()
-        } else {
-            let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-            for b in &entropy {
-                hash ^= u64::from(*b);
-                hash = hash.wrapping_mul(0x0100_0000_01b3);
-            }
-            format!("vault-{hash:016x}.dpapi")
-        };
-        let key_path = dir.join(key_filename);
 
         let unprotect_from_disk = |path: &PathBuf| -> Result<MasterKey, VaultError> {
             let mut sealed = std::fs::read(path)
@@ -309,6 +391,15 @@ impl KeyProvider for KeychainKeyProvider {
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+impl KeychainKeyProvider {
+    pub fn delete_key(&self) -> Result<(), VaultError> {
+        Err(VaultError::Keychain(
+            "OS credential vault is supported on macOS and Windows".into(),
+        ))
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 impl KeyProvider for KeychainKeyProvider {
     fn load_or_create_key(&self) -> Result<MasterKey, VaultError> {
         Err(VaultError::Keychain(
@@ -319,6 +410,41 @@ impl KeyProvider for KeychainKeyProvider {
     fn provider_label(&self) -> &'static str {
         "Unavailable"
     }
+}
+
+/// Runs a headless end-to-end check against the OS Keychain / DPAPI store using a
+/// throwaway service and account so it never modifies the production master key.
+pub fn self_test_keychain() -> Result<(), VaultError> {
+    let mut suffix = [0u8; 8];
+    getrandom::fill(&mut suffix).map_err(|_| VaultError::RandomFailed)?;
+    let account = format!(
+        "selftest-{}-{:016x}",
+        std::process::id(),
+        u64::from_le_bytes(suffix)
+    );
+    let provider = KeychainKeyProvider::new("com.thuongtin.outlook-desktop.selftest", account);
+
+    let test_result = (|| -> Result<(), VaultError> {
+        let first = provider.load_or_create_key()?;
+        let second = provider.load_or_create_key()?;
+        if first.as_bytes() != second.as_bytes() {
+            return Err(VaultError::Keychain(
+                "keychain self-test returned a different key on second read".into(),
+            ));
+        }
+        let crypto = VaultCrypto::from_key(first, provider.provider_label());
+        let probe = SecretString::new("outlook-desktop-keychain-selftest");
+        let enc = crypto.encrypt("selftest@outlook.com", SecretKind::Refresh, &probe)?;
+        let dec = crypto.decrypt("selftest@outlook.com", SecretKind::Refresh, &enc)?;
+        if dec.expose() != probe.expose() {
+            return Err(VaultError::DecryptFailed);
+        }
+        Ok(())
+    })();
+
+    let cleanup_result = provider.delete_key();
+    test_result?;
+    cleanup_result
 }
 
 #[derive(Clone)]
@@ -446,6 +572,65 @@ mod tests {
                 .decrypt("alice@outlook.com", SecretKind::Access, &enc)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn load_or_create_reads_existing_and_never_overwrites_on_error_or_race() {
+        let existing = [0x42u8; KEY_BYTES];
+
+        // 1. Existing key is returned without ever calling add_key.
+        let mut add_called = false;
+        let loaded = load_or_create_with_ops(
+            || Ok(KeyStoreRead::Found(existing)),
+            |_| {
+                add_called = true;
+                Ok(KeyStoreAdd::Added)
+            },
+        )
+        .unwrap();
+        assert_eq!(loaded.as_bytes(), &existing);
+        assert!(!add_called);
+
+        // 2. Non-NotFound read error aborts without creating a replacement key.
+        let mut add_called = false;
+        let err = load_or_create_with_ops(
+            || Err(VaultError::Keychain("OSStatus -25308".into())),
+            |_| {
+                add_called = true;
+                Ok(KeyStoreAdd::Added)
+            },
+        );
+        assert!(err.is_err());
+        assert!(!add_called);
+
+        // 3. Concurrent creation race (Duplicate) re-reads and returns the winner's key.
+        let mut reads = 0usize;
+        let loaded = load_or_create_with_ops(
+            || {
+                reads += 1;
+                if reads == 1 {
+                    Ok(KeyStoreRead::NotFound)
+                } else {
+                    Ok(KeyStoreRead::Found(existing))
+                }
+            },
+            |_| Ok(KeyStoreAdd::Duplicate),
+        )
+        .unwrap();
+        assert_eq!(reads, 2);
+        assert_eq!(loaded.as_bytes(), &existing);
+
+        // 4. First-time creation succeeds and returns the generated key.
+        let mut stored: Option<[u8; KEY_BYTES]> = None;
+        let created = load_or_create_with_ops(
+            || Ok(KeyStoreRead::NotFound),
+            |k| {
+                stored = Some(*k.as_bytes());
+                Ok(KeyStoreAdd::Added)
+            },
+        )
+        .unwrap();
+        assert_eq!(stored.as_ref(), Some(created.as_bytes()));
     }
 
     proptest! {

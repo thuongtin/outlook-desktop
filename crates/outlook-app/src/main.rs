@@ -1,8 +1,17 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 extern crate gpui_kit as gpui;
 
+mod autocomplete;
 mod bridge;
 mod bridge_login;
+#[cfg(test)]
+mod icon_tests;
+mod keybindings;
+mod notifications;
+mod palette;
 mod state;
+mod state_interactions;
 mod views;
 
 use std::path::PathBuf;
@@ -11,7 +20,7 @@ use std::sync::Arc;
 use gpui_kit::*;
 use outlook_auth::{OAuthEndpoints, TokenManager};
 use outlook_core::import::{ImportParseOptions, parse_import_text};
-use outlook_core::{AccountStateSnapshot, AccountStatus, THUNDERBIRD_CLIENT_ID};
+use outlook_core::{AccountStateSnapshot, AccountStatus, EmailAddress, THUNDERBIRD_CLIENT_ID};
 use outlook_scheduler::{AccountSyncEngine, MailScheduler, SyncBackends};
 use outlook_store::{
     InMemoryKeyProvider, KeychainKeyProvider, NewStoredMessage, Store, UpsertFolderInput,
@@ -59,8 +68,31 @@ fn parse_launch_options() -> LaunchOptions {
             "--demo-seed" => {
                 opts.demo_seed = true;
             }
+            "--allow-test-notification" => {
+                opts.allow_test_notification = true;
+            }
             "--import-modal" => {
                 opts.open_import_modal = true;
+            }
+            "--open-palette" => {
+                opts.open_palette = true;
+            }
+            "--palette-mail-search" => {
+                opts.open_palette = true;
+                opts.palette_mail_search = true;
+            }
+            "--palette-query" => {
+                if let Some(q) = args.next() {
+                    opts.palette_query = Some(q);
+                }
+            }
+            "--search-query" => {
+                if let Some(q) = args.next() {
+                    opts.search_query = Some(q);
+                }
+            }
+            "--open-autocomplete" => {
+                opts.open_autocomplete = true;
             }
             "--tab" => {
                 if let Some(tab) = args.next() {
@@ -180,7 +212,10 @@ fn seed_demo_data(store: &Store) {
             subject: "Your single-use security code".into(),
             sender_name: "Microsoft Account Team".into(),
             sender_email: "account-security-noreply@accountprotection.microsoft.com".into(),
-            to_recipients: vec![],
+            to_recipients: vec![EmailAddress {
+                name: "Alex Chen".into(),
+                address: "alex.chen@outlook.com".into(),
+            }],
             cc_recipients: vec![],
             snippet: "Use single-use code 854610 to verify your Microsoft sign-in.".into(),
             otp_code: Some("854610".into()),
@@ -199,7 +234,10 @@ fn seed_demo_data(store: &Store) {
             subject: "[GitHub] Sudo mode verification".into(),
             sender_name: "GitHub".into(),
             sender_email: "noreply@github.com".into(),
-            to_recipients: vec![],
+            to_recipients: vec![EmailAddress {
+                name: "Alex Chen".into(),
+                address: "alex.chen@outlook.com".into(),
+            }],
             cc_recipients: vec![],
             snippet: "Please enter verification code 492018 to confirm sudo access.".into(),
             otp_code: Some("492018".into()),
@@ -218,15 +256,35 @@ fn seed_demo_data(store: &Store) {
             subject: "New login from macOS arm64".into(),
             sender_name: "Cloudflare".into(),
             sender_email: "no-reply@notify.cloudflare.com".into(),
-            to_recipients: vec![],
+            to_recipients: vec![EmailAddress {
+                name: "Alex Chen".into(),
+                address: "alex.chen@outlook.com".into(),
+            }],
             cc_recipients: vec![],
             snippet: "We noticed a sign-in to your Cloudflare dashboard from macOS.".into(),
             otp_code: None,
             priority: "normal".into(),
             is_read: true,
-            has_attachments: false,
+            has_attachments: true,
             size_bytes: 3120,
         });
+        let _ = store.upsert_folder(
+            &UpsertFolderInput {
+                account_id: alex.id,
+                remote_id: "junk".into(),
+                display_name: "Junk Email".into(),
+                well_known_role: Some("junk".into()),
+                unread_count: 1,
+                total_count: 1,
+                imap_uidvalidity: None,
+                imap_last_uid: None,
+            },
+            now,
+        );
+        let _ = store.record_recent_search("from:noreply@github.com has:otp", now - 60_000);
+        let _ = store.record_recent_search("is:unread has:attachment", now - 300_000);
+        let _ = store.record_palette_recent(&format!("account:{}", alex.id), now - 30_000);
+        let _ = store.record_palette_recent("screen:search", now - 90_000);
         let _ = store.mark_account_checked(alex.id, now - 12_000, true);
     }
 }
@@ -238,6 +296,15 @@ fn main() -> anyhow::Result<()> {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .init();
+
+    if std::env::args()
+        .skip(1)
+        .any(|a| a == "--self-test-keychain")
+    {
+        outlook_store::self_test_keychain()?;
+        println!("Keychain self-test passed.");
+        return Ok(());
+    }
 
     let opts = parse_launch_options();
     let crypto = if opts.use_test_vault {
@@ -276,18 +343,32 @@ fn main() -> anyhow::Result<()> {
     ));
     let scheduler = MailScheduler::new(store.clone(), engine, settings.max_concurrent_threads);
 
+    let native_notifications = notifications::NativeNotifications::new(
+        opts.demo_seed || opts.use_test_vault,
+        opts.allow_test_notification,
+    );
+    let backend = BackendHandle::new(
+        rt.clone(),
+        store,
+        tokens,
+        scheduler.clone(),
+        native_notifications,
+    );
+
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     if !opts.demo_seed {
         let _guard = rt.enter();
         let _handle = scheduler.spawn_periodic_loop(shutdown_rx);
     }
 
-    let backend = BackendHandle::new(rt.clone(), store, tokens, scheduler);
-
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            keybindings::register_keybindings(cx);
+            if settings.notifications_enabled {
+                native_notifications.authorize();
+            }
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                     None,

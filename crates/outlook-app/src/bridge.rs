@@ -8,15 +8,18 @@ use outlook_auth::{
 use outlook_core::import::{ImportParseOptions, parse_import_text};
 use outlook_core::{
     Account, AccountEvent, AccountStateSnapshot, AppSettings, Folder, MessageDetail,
-    MessageSummary, ParsedImportAccount, ProtocolKind, SearchQuery, SecretString,
+    MessageSummary, NewMessageNotice, ParsedImportAccount, ProtocolKind, SearchQuery, SecretString,
     THUNDERBIRD_CLIENT_ID, apply_transition,
 };
 use outlook_scheduler::scheduler::now_epoch_ms;
 use outlook_scheduler::{MailScheduler, SchedulerEvent};
-use outlook_store::{ImportSummary, Store};
+use outlook_store::{
+    ContactRole, ContactSuggestion, ImportSummary, PaletteRecent, RecentSearch, Store,
+};
 use tokio::sync::{broadcast, mpsc};
 
 use crate::bridge_login::{ActiveLoginRegistry, LoginFinalizeCtx, finish_interactive_login};
+use crate::notifications::{NativeNotifications, NotificationPolicy};
 
 #[derive(Debug, Clone)]
 pub enum UiNotification {
@@ -60,6 +63,7 @@ pub struct BackendHandle {
     store: Store,
     tokens: TokenManager,
     scheduler: MailScheduler,
+    native_notifications: NativeNotifications,
     ui_tx: mpsc::UnboundedSender<UiNotification>,
     ui_rx: Arc<Mutex<Option<mpsc::UnboundedReceiver<UiNotification>>>>,
     login_registry: ActiveLoginRegistry,
@@ -72,12 +76,20 @@ impl BackendHandle {
         store: Store,
         tokens: TokenManager,
         scheduler: MailScheduler,
+        native_notifications: NativeNotifications,
     ) -> Self {
         let _ = store.recover_interrupted_logins(now_epoch_ms());
         let (ui_tx, ui_rx) = mpsc::unbounded_channel();
         let mut sched_rx = scheduler.subscribe();
         let tx_clone = ui_tx.clone();
+        let notification_store = store.clone();
         rt.spawn(async move {
+            let mut policy = NotificationPolicy::default();
+            let mut notify = |notices: &[NewMessageNotice]| {
+                if !notices.is_empty() && let Ok(settings) = notification_store.load_settings() {
+                    native_notifications.check(notices, &settings, &mut policy);
+                }
+            };
             // Coalesce per-account check notifications so large batches (10,000+ accounts)
             // never trigger quadratic full-table reloads on the UI thread.
             let mut flush_tick = tokio::time::interval(Duration::from_millis(400));
@@ -118,7 +130,11 @@ impl BackendHandle {
                                     pending_progress = Some((active, limit, in_flight_accounts));
                                 }
                             }
-                            Ok(SchedulerEvent::AccountChecked(_)) => {
+                            Ok(SchedulerEvent::AccountChecked(summary)) => {
+                                notify(&summary.new_message_notices);
+                                dirty_accounts = true;
+                            }
+                            Ok(SchedulerEvent::BatchAccountChecked) => {
                                 dirty_accounts = true;
                             }
                             Ok(SchedulerEvent::BatchFinished {
@@ -126,7 +142,9 @@ impl BackendHandle {
                                 failed,
                                 new_messages,
                                 new_otps,
+                                notices,
                             }) => {
+                                notify(&notices);
                                 dirty_accounts = false;
                                 if let Some((active, limit, in_flight)) = pending_progress.take() {
                                     let _ = tx_clone.send(UiNotification::Progress {
@@ -164,6 +182,7 @@ impl BackendHandle {
             store,
             tokens,
             scheduler,
+            native_notifications,
             ui_tx,
             ui_rx: Arc::new(Mutex::new(Some(ui_rx))),
             login_registry: ActiveLoginRegistry::default(),
@@ -213,6 +232,60 @@ impl BackendHandle {
         self.store.search_messages_fts(query).unwrap_or_default()
     }
 
+    pub fn filter_message_ids_matching_query(
+        &self,
+        ids: &[i64],
+        query: &SearchQuery,
+    ) -> std::collections::HashSet<i64> {
+        self.store
+            .filter_message_ids_matching_query(ids, query)
+            .unwrap_or_default()
+    }
+
+    pub fn suggest_contacts(
+        &self,
+        role: ContactRole,
+        prefix: &str,
+        limit: usize,
+    ) -> Vec<ContactSuggestion> {
+        self.store
+            .suggest_contacts(role, prefix, limit)
+            .unwrap_or_default()
+    }
+
+    pub fn suggest_folder_names(
+        &self,
+        account_id: Option<i64>,
+        prefix: &str,
+        limit: usize,
+    ) -> Vec<String> {
+        self.store
+            .suggest_folder_names(account_id, prefix, limit)
+            .unwrap_or_default()
+    }
+
+    pub fn record_recent_search(&self, query: &str) {
+        let _ = self.store.record_recent_search(query, now_epoch_ms());
+    }
+
+    pub fn list_recent_searches(&self, prefix: &str, limit: usize) -> Vec<RecentSearch> {
+        self.store
+            .list_recent_searches(prefix, limit)
+            .unwrap_or_default()
+    }
+
+    pub fn clear_recent_searches(&self) {
+        let _ = self.store.clear_recent_searches();
+    }
+
+    pub fn record_palette_recent(&self, item_key: &str) {
+        let _ = self.store.record_palette_recent(item_key, now_epoch_ms());
+    }
+
+    pub fn list_palette_recents(&self, limit: usize) -> Vec<PaletteRecent> {
+        self.store.list_palette_recents(limit).unwrap_or_default()
+    }
+
     pub fn load_settings(&self) -> AppSettings {
         self.store.load_settings().unwrap_or_default()
     }
@@ -222,6 +295,22 @@ impl BackendHandle {
         let _ = self.store.save_settings(&clamped);
         self.scheduler
             .set_max_concurrent_threads(clamped.max_concurrent_threads);
+    }
+
+    pub fn authorize_notifications(&self) {
+        self.native_notifications.authorize();
+    }
+
+    pub fn send_test_notification(&self, sound: bool) {
+        let tx = self.ui_tx.clone();
+        self.native_notifications.send_test(sound, move |result| {
+            let _ = tx.send(match result {
+                Ok(()) => {
+                    UiNotification::ToastSuccess("Test notification submitted to the OS".into())
+                }
+                Err(message) => UiNotification::ToastError(message.into()),
+            });
+        });
     }
 
     pub fn import_accounts(
@@ -283,32 +372,8 @@ impl BackendHandle {
 
     pub fn trigger_check_accounts(&self, account_ids: Vec<i64>) {
         let sched = self.scheduler.clone();
-        let tx = self.ui_tx.clone();
         self.rt.spawn(async move {
-            let mut handles = Vec::with_capacity(account_ids.len());
-            for id in account_ids {
-                let s = sched.clone();
-                handles.push(tokio::spawn(async move {
-                    s.check_account(id, now_epoch_ms()).await
-                }));
-            }
-            let mut ok = 0usize;
-            let mut failed = 0usize;
-            let mut new_messages = 0usize;
-            for h in handles {
-                if let Ok(Some(summary)) = h.await {
-                    if summary.ok {
-                        ok += 1;
-                        new_messages += summary.new_messages;
-                    } else {
-                        failed += 1;
-                    }
-                }
-            }
-            let _ = tx.send(UiNotification::AccountsChanged);
-            let _ = tx.send(UiNotification::ToastSuccess(format!(
-                "Selected check finished: {ok} OK, {failed} failed, {new_messages} new"
-            )));
+            let _ = sched.check_accounts(account_ids).await;
         });
     }
 
@@ -399,16 +464,22 @@ impl BackendHandle {
         }
     }
 
-    pub fn trigger_server_search(&self, generation: u64, query: String, account_id: Option<i64>) {
+    pub fn trigger_server_search(
+        &self,
+        generation: u64,
+        raw_query: String,
+        server_query: String,
+        account_id: Option<i64>,
+    ) {
         let sched = self.scheduler.clone();
         let tx = self.ui_tx.clone();
         self.rt.spawn(async move {
             let outcome = sched
-                .search_server(&query, account_id, 25, now_epoch_ms())
+                .search_server(&server_query, account_id, 25, now_epoch_ms())
                 .await;
             let _ = tx.send(UiNotification::ServerSearchCompleted {
                 generation,
-                query,
+                query: raw_query,
                 results: outcome.hits,
                 targeted_accounts: outcome.targeted_accounts,
                 failed_accounts: outcome.failed_accounts,

@@ -3,7 +3,7 @@ use std::sync::Arc;
 use outlook_auth::{AuthError, TokenManager, ValidAccessToken};
 use outlook_core::{
     AccountEvent, AccountStateSnapshot, AccountStatus, CheckSummary, MessageDetail, MessageSummary,
-    ProtocolKind, apply_transition, detect_otp,
+    NewMessageNotice, ProtocolKind, apply_transition, detect_otp, redact_secrets_in_text,
 };
 use outlook_mail::{
     GraphBackend, ImapBackend, MAX_RAW_MIME_BYTES, MailBackend, MailError, RemoteFolder,
@@ -11,6 +11,8 @@ use outlook_mail::{
 };
 use outlook_store::{NewStoredMessage, Store, UpdateMessageBodyInput, UpsertFolderInput};
 use rand::Rng;
+
+type StoredNotice = (Option<String>, NewMessageNotice);
 
 #[derive(Clone)]
 pub struct SyncBackends {
@@ -103,6 +105,7 @@ impl AccountSyncEngine {
                 fetched: 0,
                 new_messages: 0,
                 new_otp_codes: vec![],
+                new_message_notices: vec![],
                 status: AccountStatus::Error,
                 error_code: Some("account_not_found".into()),
                 error_message: Some("Account not found".into()),
@@ -155,6 +158,7 @@ impl AccountSyncEngine {
                                 fetched: messages.len(),
                                 new_messages: 0,
                                 new_otp_codes: vec![],
+                                new_message_notices: vec![],
                                 status: AccountStatus::Error,
                                 error_code: Some("store_error".into()),
                                 error_message: Some(e.to_string()),
@@ -189,6 +193,7 @@ impl AccountSyncEngine {
                                 fetched: messages.len(),
                                 new_messages: 0,
                                 new_otp_codes: vec![],
+                                new_message_notices: vec![],
                                 status: AccountStatus::Error,
                                 error_code: Some("store_error".into()),
                                 error_message: Some(e.to_string()),
@@ -199,14 +204,26 @@ impl AccountSyncEngine {
 
                 let mut new_messages = 0usize;
                 let mut new_otps = Vec::new();
+                let mut notices = Vec::new();
                 for m in &messages {
                     match self.store_remote_meta(account_id, folder_id, m, now_ms, false) {
-                        Ok(Some(otp)) => {
+                        Ok(Some((code, notice))) => {
                             new_messages += 1;
-                            if let Some(code) = otp
+                            if let Some(code) = code
                                 && !new_otps.contains(&code)
                             {
                                 new_otps.push(code);
+                            }
+                            if !self
+                                .store
+                                .has_earlier_message_copy(
+                                    account_id,
+                                    &m.remote_id,
+                                    &m.internet_message_id,
+                                )
+                                .unwrap_or(true)
+                            {
+                                notices.push(notice);
                             }
                         }
                         Ok(None) => {}
@@ -218,6 +235,7 @@ impl AccountSyncEngine {
                                 fetched: messages.len(),
                                 new_messages,
                                 new_otp_codes: new_otps,
+                                new_message_notices: notices,
                                 status: AccountStatus::Error,
                                 error_code: Some("store_error".into()),
                                 error_message: Some(err_msg),
@@ -233,6 +251,7 @@ impl AccountSyncEngine {
                         fetched: messages.len(),
                         new_messages,
                         new_otp_codes: new_otps,
+                        new_message_notices: notices,
                         status: AccountStatus::Error,
                         error_code: Some("store_error".into()),
                         error_message: Some(e.to_string()),
@@ -245,6 +264,7 @@ impl AccountSyncEngine {
                     fetched: messages.len(),
                     new_messages,
                     new_otp_codes: new_otps,
+                    new_message_notices: notices,
                     status: AccountStatus::Ok,
                     error_code: None,
                     error_message: None,
@@ -259,6 +279,7 @@ impl AccountSyncEngine {
                     fetched: 0,
                     new_messages: 0,
                     new_otp_codes: vec![],
+                    new_message_notices: vec![],
                     status,
                     error_code: Some(code),
                     error_message: Some(msg),
@@ -484,7 +505,7 @@ impl AccountSyncEngine {
             .map_err(|e| e.to_string())
     }
 
-    /// Returns `Ok(Some(otp_code))` when a newly inserted message was stored,
+    /// Returns `Ok(Some(notice))` when a newly inserted message was stored,
     /// `Ok(None)` if already seen, or `Err` on storage failure.
     fn store_remote_meta(
         &self,
@@ -493,7 +514,7 @@ impl AccountSyncEngine {
         m: &RemoteMessageMeta,
         now_ms: i64,
         preserve_existing_folder: bool,
-    ) -> Result<Option<Option<String>>, String> {
+    ) -> Result<Option<StoredNotice>, String> {
         let otp = detect_otp(&m.subject, &m.snippet);
         let inserted = self
             .store
@@ -524,7 +545,27 @@ impl AccountSyncEngine {
                 preserve_existing_folder,
             )
             .map_err(|e| e.to_string())?;
-        Ok(if inserted { Some(otp.code) } else { None })
+        Ok(inserted.then(|| {
+            let safe_otp = otp.code.clone().filter(|_| {
+                redact_secrets_in_text(&m.subject) == m.subject
+                    && redact_secrets_in_text(&m.snippet) == m.snippet
+            });
+            (
+                otp.code,
+                NewMessageNotice {
+                    account_id,
+                    message_key: if m.internet_message_id.trim().is_empty() {
+                        format!("remote:{}", m.remote_id)
+                    } else {
+                        format!("internet:{}", m.internet_message_id.trim())
+                    },
+                    sender_email: m.sender_email.clone(),
+                    // Do not promote a credential fragment to an OS-visible code.
+                    otp_code: safe_otp,
+                    high_priority: otp.priority == outlook_core::OtpPriority::High,
+                },
+            )
+        }))
     }
 
     fn record_sync_error(

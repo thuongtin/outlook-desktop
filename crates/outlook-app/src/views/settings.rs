@@ -132,6 +132,7 @@ pub fn render_settings_view(
                         .v_flex()
                         .p_5()
                         .gap_4()
+                        .child(notifications_card(view, border, muted, cx))
                 .child(
                     // Card 1: Sync & Concurrency
                     div()
@@ -383,4 +384,67 @@ pub fn render_settings_view(
                 ),
         )
         .into_any_element()
+}
+
+fn notifications_card(
+    view: &OutlookAppView,
+    border: Hsla,
+    muted: Hsla,
+    cx: &mut Context<OutlookAppView>,
+) -> impl IntoElement {
+    div()
+        .v_flex()
+        .p_4()
+        .rounded_xl()
+        .border_1()
+        .border_color(border)
+        .gap_3()
+        .child(div().text_sm().font_semibold().child("Notifications"))
+        .child(div().text_xs().text_color(muted).child(
+            "Get system alerts while Outlook Desktop is running. Verification codes may appear on the lock screen.",
+        ))
+        .child(
+            Switch::new("sw-notifications")
+                .checked(view.settings.notifications_enabled)
+                .label("Enable desktop notifications")
+                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                    this.settings.notifications_enabled = *checked;
+                    this.backend.save_settings(&this.settings);
+                    if *checked {
+                        this.backend.authorize_notifications();
+                    }
+                    cx.notify();
+                })),
+        )
+        .child(
+            Switch::new("sw-notification-otp")
+                .checked(view.settings.notify_otp_only)
+                .label("Only verification codes and security messages")
+                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                    this.settings.notify_otp_only = *checked;
+                    this.backend.save_settings(&this.settings);
+                    cx.notify();
+                })),
+        )
+        .child(
+            Switch::new("sw-notification-sound")
+                .checked(view.settings.notify_sound)
+                .label("Play notification sound")
+                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                    this.settings.notify_sound = *checked;
+                    this.backend.save_settings(&this.settings);
+                    cx.notify();
+                })),
+        )
+        .child(
+            div().child(
+                Button::new("btn-test-notification")
+                    .small()
+                    .outline()
+                    .label("Send Test Notification")
+                    .on_click(cx.listener(|this, _, _, _| {
+                        this.backend.send_test_notification(this.settings.notify_sound);
+                    })),
+            ),
+        )
 }

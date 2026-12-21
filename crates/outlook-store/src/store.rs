@@ -11,7 +11,8 @@ use thiserror::Error;
 
 use crate::crypto::{SecretKind, VaultCrypto, VaultError};
 use crate::schema::{
-    configure_connection, harden_db_permissions, prepare_db_permissions, run_migrations,
+    configure_connection, harden_db_permissions, prepare_db_permissions,
+    rebuild_contact_index_conn, run_migrations,
 };
 
 #[derive(Debug, Error)]
@@ -291,8 +292,13 @@ impl Store {
     }
 
     pub fn delete_account(&self, id: i64) -> Result<bool, StoreError> {
-        let conn = self.writer_conn();
-        let n = conn.execute("DELETE FROM accounts WHERE id = ?1", params![id])?;
+        let mut conn = self.writer_conn();
+        let tx = conn.transaction()?;
+        let n = tx.execute("DELETE FROM accounts WHERE id = ?1", params![id])?;
+        if n > 0 {
+            rebuild_contact_index_conn(&tx)?;
+        }
+        tx.commit()?;
         Ok(n > 0)
     }
 

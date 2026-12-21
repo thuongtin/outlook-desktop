@@ -1,0 +1,97 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <!-- macOS Big Sur+ squircle ambient shadow -->
+    <filter id="squircleShadow" x="-12%" y="-8%" width="124%" height="128%">
+      <feDropShadow dx="0" dy="22" stdDeviation="24" flood-color="#072247" flood-opacity="0.30"/>
+      <feDropShadow dx="0" dy="6" stdDeviation="8" flood-color="#072247" flood-opacity="0.18"/>
+    </filter>
+    <!-- Soft depth for envelope body -->
+    <filter id="envShadow" x="-10%" y="-10%" width="120%" height="130%">
+      <feDropShadow dx="0" dy="16" stdDeviation="16" flood-color="#052652" flood-opacity="0.28"/>
+    </filter>
+    <!-- Soft shadow for upper flap -->
+    <filter id="flapShadow" x="-10%" y="-10%" width="120%" height="140%">
+      <feDropShadow dx="0" dy="10" stdDeviation="10" flood-color="#0A458A" flood-opacity="0.22"/>
+    </filter>
+
+    <!-- Primary clean blue gradient matching app accent (#0A66C2) -->
+    <linearGradient id="bgGrad" x1="0.15" y1="0.0" x2="0.85" y2="1.0">
+      <stop offset="0%" stop-color="#35A2FF"/>
+      <stop offset="48%" stop-color="#0E6FD4"/>
+      <stop offset="100%" stop-color="#07448F"/>
+    </linearGradient>
+
+    <!-- Subtle top glass rim -->
+    <linearGradient id="rimGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.45"/>
+      <stop offset="35%" stop-color="#FFFFFF" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#001B3F" stop-opacity="0.22"/>
+    </linearGradient>
+
+    <!-- Rising letter card inside envelope -->
+    <linearGradient id="cardGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#DCEEFF"/>
+    </linearGradient>
+
+    <!-- Crisp white envelope lower pocket -->
+    <linearGradient id="pocketGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#E7F2FD"/>
+    </linearGradient>
+
+    <!-- Subtle side fold shading -->
+    <linearGradient id="lowerFoldGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#D7E8FA"/>
+      <stop offset="100%" stop-color="#F6FAFF"/>
+    </linearGradient>
+
+    <!-- Sky-blue accent bar on letter card -->
+    <linearGradient id="barGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0A66C2"/>
+      <stop offset="100%" stop-color="#38A3FF"/>
+    </linearGradient>
+
+    <clipPath id="envClip">
+      <rect x="216" y="346" width="592" height="414" rx="58"/>
+    </clipPath>
+  </defs>
+
+  <!-- Big Sur+ rounded square (824x824 centered inside 1024x1024 with 100px Apple HIG padding) -->
+  <g filter="url(#squircleShadow)">
+    <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#bgGrad)"/>
+    <rect x="104" y="104" width="816" height="816" rx="182" fill="none" stroke="url(#rimGrad)" stroke-width="8"/>
+  </g>
+
+  <!-- Subtle radial glow behind envelope -->
+  <circle cx="512" cy="480" r="300" fill="#7CC4FF" fill-opacity="0.16"/>
+
+  <!-- Envelope back & peeking letter card -->
+  <g filter="url(#envShadow)">
+    <!-- Back interior pocket of open envelope -->
+    <path d="M 216 404 C 216 372 242 346 274 346 L 750 346 C 782 346 808 372 808 404 L 808 702 C 808 734 782 760 750 760 L 274 760 C 242 760 216 734 216 702 Z" fill="#BBD9F7"/>
+
+    <!-- Peeking crisp mail sheet (gives distinctive modern silhouette even at 16px) -->
+    <rect x="284" y="232" width="456" height="316" rx="44" fill="url(#cardGrad)"/>
+    <!-- Two bold abstract message bars + warm amber verification dot -->
+    <rect x="352" y="294" width="212" height="30" rx="15" fill="url(#barGrad)"/>
+    <rect x="352" y="348" width="320" height="24" rx="12" fill="#9BC8F4"/>
+    <circle cx="642" cy="309" r="24" fill="#F59E0B"/>
+    <circle cx="642" cy="309" r="11" fill="#FEF3C7"/>
+
+    <!-- Front envelope pocket clipped to clean rounded rect -->
+    <g clip-path="url(#envClip)">
+      <!-- Left and right diagonal wings -->
+      <path d="M 216 364 L 512 586 L 216 760 Z" fill="url(#pocketGrad)"/>
+      <path d="M 808 364 L 512 586 L 808 760 Z" fill="#EDF5FE"/>
+      <!-- Bottom fold triangle -->
+      <path d="M 216 760 L 456 544 C 488 516 536 516 568 544 L 808 760 Z" fill="url(#lowerFoldGrad)"/>
+      <!-- Crisp cerulean V-fold groove + bright white highlight so envelope reads cleanly even at 16px -->
+      <path d="M 216 376 L 478 576 C 498 591 526 591 546 576 L 808 376" fill="none" stroke="#6BA9E8" stroke-opacity="0.72" stroke-width="26" stroke-linecap="round" stroke-linejoin="round"/>
+      <path d="M 216 362 L 478 562 C 498 577 526 577 546 562 L 808 362" fill="none" stroke="#FFFFFF" stroke-width="14" stroke-linecap="round" stroke-linejoin="round" filter="url(#flapShadow)"/>
+    </g>
+
+    <!-- Subtle outer envelope rim for crispness at 16px -->
+    <rect x="216" y="346" width="592" height="414" rx="58" fill="none" stroke="#FFFFFF" stroke-opacity="0.65" stroke-width="6"/>
+  </g>
+</svg>

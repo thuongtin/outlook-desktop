@@ -1,9 +1,11 @@
 pub mod accounts;
 pub mod accounts_table;
+pub mod command_palette;
 pub mod import_modal;
 pub mod mailbox;
 pub mod mailbox_reader;
 pub mod search;
+pub mod search_autocomplete;
 pub mod settings;
 pub mod sidebar;
 

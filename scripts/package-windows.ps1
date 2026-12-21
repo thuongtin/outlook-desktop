@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "0.1.0"
+    [string]$Version = "0.2.0"
 )
 
 $ErrorActionPreference = "Stop"
@@ -14,8 +14,8 @@ try {
     }
 
     $DistDir = Join-Path $Root "dist"
-    $StageDir = Join-Path $DistDir "Outlook-Desktop-v$Version-windows-x86_64"
-    $ZipPath = Join-Path $DistDir "Outlook-Desktop-v$Version-windows-x86_64.zip"
+    $StageDir = Join-Path $DistDir "Outlook-Desktop-v$Version-windows-x64"
+    $ZipPath = Join-Path $DistDir "Outlook-Desktop-v$Version-windows-x64.zip"
 
     if (Test-Path $StageDir) { Remove-Item -Recurse -Force $StageDir }
     if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }

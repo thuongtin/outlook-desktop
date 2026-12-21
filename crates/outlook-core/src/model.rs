@@ -196,6 +196,16 @@ pub struct AppSettings {
     pub default_interactive_protocol: ProtocolKind,
     /// Allow non-Thunderbird client IDs during import (off by default).
     pub allow_custom_client_id: bool,
+    #[serde(default = "default_on")]
+    pub notifications_enabled: bool,
+    #[serde(default)]
+    pub notify_otp_only: bool,
+    #[serde(default = "default_on")]
+    pub notify_sound: bool,
+}
+
+fn default_on() -> bool {
+    true
 }
 
 impl Default for AppSettings {
@@ -207,6 +217,9 @@ impl Default for AppSettings {
             daily_keepalive_enabled: true,
             default_interactive_protocol: ProtocolKind::Graph,
             allow_custom_client_id: false,
+            notifications_enabled: true,
+            notify_otp_only: false,
+            notify_sound: true,
         }
     }
 }
@@ -237,6 +250,16 @@ pub struct SearchQuery {
     pub include_server: bool,
 }
 
+/// Metadata from a newly inserted message, without subject, snippet or credentials.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewMessageNotice {
+    pub account_id: i64,
+    pub message_key: String,
+    pub sender_email: String,
+    pub otp_code: Option<String>,
+    pub high_priority: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckSummary {
     pub account_id: i64,
@@ -245,7 +268,39 @@ pub struct CheckSummary {
     pub fetched: usize,
     pub new_messages: usize,
     pub new_otp_codes: Vec<String>,
+    #[serde(skip)]
+    pub new_message_notices: Vec<NewMessageNotice>,
     pub status: AccountStatus,
     pub error_code: Option<String>,
     pub error_message: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_settings_keep_user_values_and_get_notification_defaults() {
+        let json = r#"{
+            "check_interval_minutes": 15, "max_concurrent_threads": 7, "sync_top": 50,
+            "daily_keepalive_enabled": false, "default_interactive_protocol": "imap",
+            "allow_custom_client_id": true
+        }"#;
+        let mut settings: AppSettings = serde_json::from_str(json).unwrap();
+        assert_eq!(settings.check_interval_minutes, 15);
+        assert_eq!(settings.max_concurrent_threads, 7);
+        assert!(!settings.daily_keepalive_enabled);
+        assert!(settings.notifications_enabled);
+        assert!(!settings.notify_otp_only);
+        assert!(settings.notify_sound);
+
+        settings.notifications_enabled = false;
+        settings.notify_otp_only = true;
+        settings.notify_sound = false;
+        let encoded = serde_json::to_string(&settings).unwrap();
+        assert_eq!(
+            serde_json::from_str::<AppSettings>(&encoded).unwrap(),
+            settings
+        );
+    }
 }

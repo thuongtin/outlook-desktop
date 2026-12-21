@@ -174,6 +174,81 @@ fn recover_interrupted_logins_restores_logging_in_accounts() {
 }
 
 #[test]
+fn notification_identity_persists_across_alternate_remote_ids() {
+    let store = test_store();
+    let parsed = parse_import_text("alias@outlook.com", ImportParseOptions::default());
+    store
+        .import_accounts(&parsed.accounts, false, 1_000)
+        .unwrap();
+    let account = store
+        .get_account_by_email("alias@outlook.com")
+        .unwrap()
+        .unwrap();
+    let folder_id = store
+        .upsert_folder(
+            &UpsertFolderInput {
+                account_id: account.id,
+                remote_id: "inbox".into(),
+                display_name: "Inbox".into(),
+                well_known_role: Some("inbox".into()),
+                unread_count: 0,
+                total_count: 0,
+                imap_uidvalidity: None,
+                imap_last_uid: None,
+            },
+            1_000,
+        )
+        .unwrap();
+    let mut message = NewStoredMessage {
+        account_id: account.id,
+        folder_id,
+        remote_id: "msg-1".into(),
+        internet_message_id: " <1@test> ".into(),
+        received_at: 2000,
+        first_seen_at: 2000,
+        subject: "Mã xác minh đăng nhập".into(),
+        sender_name: "Microsoft".into(),
+        sender_email: "security@microsoft.com".into(),
+        to_recipients: vec![],
+        cc_recipients: vec![],
+        snippet: "Mã OTP của bạn là 854610".into(),
+        otp_code: Some("854610".into()),
+        priority: "high".into(),
+        is_read: false,
+        has_attachments: true,
+        size_bytes: 512,
+    };
+    assert!(store.upsert_message(&message).unwrap());
+    assert!(
+        !store
+            .has_earlier_message_copy(account.id, &message.remote_id, &message.internet_message_id)
+            .unwrap()
+    );
+    message.remote_id = "alternate-remote-id".into();
+    message.internet_message_id = "<1@test>".into();
+    assert!(store.upsert_message(&message).unwrap());
+    assert!(
+        store
+            .has_earlier_message_copy(account.id, &message.remote_id, &message.internet_message_id)
+            .unwrap()
+    );
+    assert!(
+        !store
+            .has_earlier_message_copy(
+                account.id + 1,
+                &message.remote_id,
+                &message.internet_message_id
+            )
+            .unwrap()
+    );
+    assert!(
+        !store
+            .has_earlier_message_copy(account.id, &message.remote_id, "")
+            .unwrap()
+    );
+}
+
+#[test]
 fn fts5_search_supports_vietnamese_diacritics_and_redacted_export_hides_secrets() {
     let store = test_store();
     let tok = "M.C501_BAY_never_export_this_token_0123456789abcdef";

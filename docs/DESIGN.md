@@ -1,7 +1,7 @@
 # Outlook Desktop (GPUI + gpui-kit) Design Document
 
 Date: 2026-12-21
-Status: Implemented (v0.1.0)
+Status: Implemented (v0.2.0)
 Target Platform: macOS (Apple Silicon arm64, native desktop binary)
 Location: Standalone Cargo workspace
 
@@ -20,6 +20,8 @@ Core capabilities:
 5. Configurable periodic checking with jitter, per-account backoff, and a global `max_concurrent_threads` concurrency cap.
 6. Strict credential security: macOS Keychain-backed encryption at rest, zero secret logging, and automatic redaction in UI copy/export.
 7. OTP / verification code detection (ported from the Cloudflare Worker's multilingual detector) with one-click copy in the mailbox view.
+
+8. Native OS notifications for newly synced inbox mail while the app is running, including minimized windows.
 
 ### 1.2 Non-Goals (v1)
 - Sending/composing emails or calendar/contacts sync (read-only inbox/folder monitoring and inspection first; compose can be added later because Thunderbird scopes already cover read/write).
@@ -444,6 +446,33 @@ Mockups (clean native macOS aesthetic, rendered at 2x Retina in `docs/desktop/mo
 3. [03-mailbox.png](mockups/03-mailbox.png): **Mailbox & Message Reader** - 3-pane native macOS layout (Accounts/Folders | Virtualized Message List with unread dots and OTP tags | Sanitized Message Reader with One-Click Copy OTP card, "Remote images blocked" bar, and attachment chips).
 4. [04-search.png](mockups/04-search.png): **Global Search** - instant FTS5 search bar with filters (Account, Folder, OTP Only, Has Attachments), "Include Server Search" toggle, highlighted match snippets, and right-hand preview pane.
 5. [05-settings.png](mockups/05-settings.png): **Settings** - Periodic check interval & jitter, Max concurrent threads (`1..64`) slider/stepper, Sync depth & keep-alive, Protocol preference (Auto / Graph / IMAP XOAUTH2), Keychain Vault status, and Redacted Export.
+6. [06-command-palette.png](mockups/06-command-palette.png): **Quick Command Palette (`Cmd+K` / `Ctrl+K`)** - fuzzy search across 10,000+ accounts, current-account folders, screens, actions, recent items at the top, and an inline `Search Mail` mode toggle (`/`).
+7. [07-search-autocomplete.png](mockups/07-search-autocomplete.png): **Search Autocomplete & Query Operators** - live debounced FTS5 search-as-you-type with indexed sender/recipient completions (`contact_index`), all 10 structured operators, recent searches with `Clear recent`, and `Tab` completion.
+8. [08-app-icon-preview.png](mockups/08-app-icon-preview.png): **Original App Icon** - macOS Big Sur+ rounded-square open-envelope icon (`AppIcon.icns` 16–1024px @1x/@2x, Windows `AppIcon.ico` 16/24/32/48/64/256px) verified on light and dark surfaces.
+
+### 10.1 Keyboard Shortcuts
+
+All bindings are registered in `outlook-app::keybindings` after `gpui_kit::init` using platform-appropriate modifiers (`Cmd` on macOS, `Ctrl` on Windows/Linux) and contextual descendant predicates (`OutlookPalette > Input`, `OutlookSearchAutocomplete > Input`) to avoid collisions with `gpui-kit` single-line `Input` Emacs bindings (`Ctrl+K`, `Ctrl+F` on macOS) and macOS system defaults.
+
+| Shortcut (macOS) | Shortcut (Windows/Linux) | Scope | Action |
+|---|---|---|---|
+| `Cmd+K` | `Ctrl+K` | Global (every screen) | Toggle Quick Command Palette (accounts, folders, screens, actions, mail search) |
+| `Cmd+F` | `Ctrl+F` | Global (every screen) | Focus active screen filter or Search box (opens Mailbox picker on Mailbox tab) |
+| `Cmd+R` | `Ctrl+R` | Global (every screen) | Check current account (or all eligible accounts if none selected) |
+| `Esc` | `Esc` | Global / Overlay | Close top-most popup (Command Palette → Autocomplete dropdown → Import Modal → Mailbox Picker → Quick Add) |
+| `↑` / `↓` | `↑` / `↓` | Palette / Autocomplete | Move highlight up/down through ranked results or suggestions |
+| `Enter` | `Enter` | Palette / Autocomplete | Execute highlighted item or run mail search |
+| `Tab` | `Tab` | Autocomplete / Palette Mail Mode | Accept highlighted operator, sender, recipient, account, folder, or recent search |
+| `/` | `/` | Command Palette (leading char) | Switch palette directly into Mail Search autocomplete mode |
+
+### 10.2 Search Query Operators & Indexed Autocomplete (`schema_version = 2`)
+
+- **Supported operators** (parsed and canonically round-tripped in `outlook-core::search_query`, wired into SQLite queries in `outlook-store::search`):
+  `from:`, `to:`, `subject:`, `has:attachment`, `is:unread`, `has:otp`, `account:`, `folder:`, `before:YYYY-MM-DD`, `after:YYYY-MM-DD`.
+- **Indexed contact completion (`contact_index` + `message_recipients`)**:
+  Deduplicated per-role contact index with B-tree indexes `(role, email COLLATE NOCASE)` and `(role, display_name COLLATE NOCASE)` so sender/recipient autocomplete stays sub-millisecond with 100k+ stored messages, paired with 80ms/160ms UI debouncing and strict result caps.
+- **Local persistence**:
+  Recent searches (`recent_searches` table, capped at 25, clearable from the dropdown) and recent palette targets (`palette_recents` table, capped at 20) persist locally in `mailbox.db`.
 
 ---
 
@@ -494,3 +523,13 @@ Mockups (clean native macOS aesthetic, rendered at 2x Retina in `docs/desktop/mo
 2. **Imported passwords on `email|password` lines (Approved: Option A)**: Discard passwords by default (matching the Worker), with an explicit off-by-default checkbox in the Import Dialog to store passwords encrypted in the Vault as a login copy helper.
 3. **Default protocol for new interactive logins (Approved: Option A)**: Default to **Microsoft Graph** for new interactive logins, with full **IMAP XOAUTH2** (`outlook.office365.com:993`) auto-selected for IMAP-scoped imported tokens and selectable in Settings.
 4. **Workspace layout**: Standalone Cargo workspace.
+
+## Native desktop notifications
+
+The scheduler publishes newly inserted inbox message notices with a standalone `AccountChecked` or with `BatchFinished` for periodic, all-account, and selected-account checks. Intermediate batch account events only refresh the UI. The SQLite uniqueness constraint on account/remote ID prevents repeat sync alerts across launches, and an indexed lookup skips alternate remote IDs for the same cached mailbox and Internet Message-ID. A bounded in-process window additionally suppresses event replays. The same code value in an unrelated new message is not treated as a duplicate.
+
+The policy applies the persisted preferences first, then puts OTPs ahead of high-priority security messages and ordinary mail. More than three eligible messages produce one summary with message, mailbox, and OTP counts. Individual notifications include only the detected code, mailbox number, and a sanitized sender domain, never subject, body, display name, or vault credentials.
+
+`AppSettings` adds `notifications_enabled` (on), `notify_otp_only` (off), and `notify_sound` (on) with per-field serde defaults for older SQLite JSON. The Notifications card also has an explicit test action with synthetic content.
+
+macOS uses [UNUserNotificationCenter](https://developer.apple.com/documentation/usernotifications/unusernotificationcenter) only from the verified signed app bundle. It requests permission at startup when enabled, or on enable/test. OS settings control actual banner, list, preview, and sound presentation. Unbundled, unsupported, and unit-test builds make no native request. Fixture launches suppress automatic delivery and require `--allow-test-notification` for the test button. Windows uses WinRT Toast and requires a Start Menu shortcut registered to `ThuongTin.OutlookDesktop` ([Microsoft registration guide](https://learn.microsoft.com/en-us/windows/win32/shell/enable-desktop-toast-with-appusermodelid)). This is local delivery after application sync, not APNs/WNS or an app-closed background service.

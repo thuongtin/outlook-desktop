@@ -1,14 +1,23 @@
 # Outlook Desktop
 
-Ứng dụng desktop đa nền tảng (**macOS Apple Silicon** & **Windows x64**) viết bằng Rust với **GPUI** và **gpui-kit 1.1.0**, hỗ trợ quản lý, kiểm tra và tìm kiếm hàng loạt hộp thư Outlook / Hotmail / Microsoft 365 sử dụng public OAuth2 client của Mozilla Thunderbird (`9e5f94bc-e8a4-4e73-b8be-63364c29d753`).
+Ứng dụng desktop đa nền tảng (**macOS Apple Silicon** và **Windows x64**) viết bằng Rust với **GPUI** và **gpui-kit 1.1.0**, hỗ trợ quản lý, kiểm tra, tìm kiếm và nhận thông báo cho hàng loạt hộp thư Outlook / Hotmail / Microsoft 365 sử dụng public OAuth2 client của Mozilla Thunderbird (`9e5f94bc-e8a4-4e73-b8be-63364c29d753`).
 
 ## Tải bản phát hành (Releases)
 
-Tải trực tiếp bản dựng sẵn tại [GitHub Releases](https://github.com/thuongtin/outlook-desktop/releases):
+Tải bản dựng sẵn tại [GitHub Releases](https://github.com/thuongtin/outlook-desktop/releases):
 
-- **macOS (Apple Silicon arm64)**: `Outlook-Desktop-v0.1.0-macos-arm64.zip` (đã ký mã với `Developer ID Application` và Hardened Runtime). Giải nén và kéo `Outlook Desktop.app` vào `/Applications`.
-- **Windows (x86_64)**: `Outlook-Desktop-v0.1.0-windows-x86_64.zip`. Giải nén và chạy `outlook-desktop.exe`.
-- Kiểm tra toàn vẹn tệp bằng `SHA256SUMS.txt` đi kèm bản phát hành.
+- **macOS (Apple Silicon arm64)**: `Outlook-Desktop-v0.2.0-macos-arm64.dmg` (đã ký mã và công chứng Apple). Mở tệp `.dmg` và kéo **Outlook Desktop.app** vào thư mục **Applications**.
+- **Windows (x64)**: `Outlook-Desktop-v0.2.0-windows-x64.zip` (chưa ký mã số / unsigned). Giải nén và chạy `outlook-desktop.exe`.
+  - **Lưu ý Windows SmartScreen**: Do bản Windows chưa có chứng chỉ ký mã thương mại, Windows Defender SmartScreen có thể hiển thị cảnh báo "Windows protected your PC" khi mở lần đầu. Bấm **More info** rồi chọn **Run anyway** để chạy ứng dụng.
+  - **Thông báo trên Windows**: Ứng dụng dùng WinRT Toast với AppUserModelID `ThuongTin.OutlookDesktop`. Khi chạy tệp `.exe` rời chưa cài đặt, Windows có thể không hiển thị toast cho đến khi tạo lối tắt (shortcut) trong Start Menu có gắn AppUserModelID `ThuongTin.OutlookDesktop` (xem hướng dẫn chi tiết trong tệp `README.txt` đi kèm gói `.zip` hoặc mục Thông báo hệ thống bên dưới).
+- Đối chiếu mã kiểm tra toàn vẹn bằng tệp `SHA256SUMS.txt` đi kèm bản phát hành:
+  ```bash
+  # macOS / Linux
+  shasum -a 256 -c SHA256SUMS.txt
+
+  # Windows PowerShell
+  Get-FileHash .\Outlook-Desktop-v0.2.0-windows-x64.zip -Algorithm SHA256
+  ```
 
 ## Ảnh chụp màn hình
 
@@ -20,9 +29,13 @@ Tải trực tiếp bản dựng sẵn tại [GitHub Releases](https://github.co
 | --- | --- |
 | ![Mailbox](docs/screenshots/03-mailbox.png) | ![Search](docs/screenshots/04-search.png) |
 
-| Cài đặt chu kỳ & Số luồng đồng thời |
-| --- |
-| ![Settings](docs/screenshots/05-settings.png) |
+| Bảng lệnh nhanh (Cmd+K / Ctrl+K) | Tìm thư trực tiếp từ bảng lệnh |
+| --- | --- |
+| ![Command Palette](docs/screenshots/06-command-palette.png) | ![Palette Mail Search](docs/screenshots/07-palette-mail-search.png) |
+
+| Gợi ý tự động & Toán tử tìm kiếm | Cài đặt chu kỳ, số luồng & thông báo |
+| --- | --- |
+| ![Search Autocomplete](docs/screenshots/08-search-autocomplete.png) | ![Settings](docs/screenshots/05-settings.png) |
 
 ## Tính năng chính
 
@@ -36,17 +49,38 @@ Tải trực tiếp bản dựng sẵn tại [GitHub Releases](https://github.co
   - Không gửi tham số `scope` khi gọi `grant_type=refresh_token` để tránh lỗi `invalid_grant` / `AADSTS70000`, đồng thời khóa refresh theo từng tài khoản và lưu nguyên tử token mới.
 - **Hộp thư chuẩn native và nhận diện OTP đa ngôn ngữ**:
   - Bộ chọn tài khoản có ô tìm kiếm nhanh (hỗ trợ Unified Inbox và danh sách 10.000+ tài khoản), chuyển đổi thư mục đầy đủ (`Inbox`, `Junk Email`, `Sent Items`, ...).
-  - Tải MIME theo nhu cầu (giới hạn 20 MiB), lọc sạch HTML nguy hiểm (`<script>`, `<iframe>`, `<form>`, `javascript:`, event handler), chặn ảnh từ xa mặc định và tự động nhận diện mã OTP đa ngôn ngữ kèm nút **Copy Code**.
-- **Tìm kiếm cực nhanh**:
-  - Tìm kiếm tức thì cục bộ bằng **SQLite FTS5** (tích hợp sẵn qua `rusqlite` với feature `bundled`), hỗ trợ bỏ dấu tiếng Việt.
-  - Tìm kiếm trực tiếp trên máy chủ (Graph `$search` / IMAP `UID SEARCH`) theo yêu cầu và gộp kết quả vào bộ nhớ cục bộ.
+  - Tải MIME theo nhu cầu (giới hạn 20 MiB), lọc sạch HTML nguy hiểm (`<script>`, `<iframe>`, `<form>`, `javascript:`, event handler), chặn ảnh từ xa mặc định và tự động nhận diện mã OTP đa ngôn ngữ (tiếng Anh, Việt, Nhật, Tây Ban Nha, Bồ Đào Nha, Pháp, Đức, Ý) kèm nút **Copy Code**.
+- **Tìm kiếm cực nhanh & gợi ý tự động (Autocomplete)**:
+  - Tìm kiếm tức thì khi gõ bằng **SQLite FTS5** (nhúng sẵn qua `rusqlite` với feature `bundled`), hỗ trợ bỏ dấu tiếng Việt, giữ nút **Search Local (FTS5)** và **Search Server Now**.
+  - Hỗ trợ đầy đủ 10 toán tử truy vấn: `from:`, `to:`, `subject:`, `has:attachment`, `is:unread`, `has:otp`, `account:`, `folder:`, `before:`, `after:`.
+  - Gợi ý tự động người gửi/người nhận qua bảng chỉ mục `contact_index` (tối ưu cho >100.000 thư), lưu lịch sử tìm kiếm gần đây kèm nút xóa nhanh, điều hướng bằng `↑`/`↓` và `Tab`.
+- **Bảng lệnh nhanh (`Cmd+K` / `Ctrl+K`)**:
+  - Mở nhanh từ mọi màn hình để chuyển tài khoản (tìm mờ fuzzy qua hơn 10.000 tài khoản), chuyển thư mục, chuyển màn hình, chạy thao tác nhanh (**Check All Now**, **Check Current Account**, **Import List**, **Add / Sign In**), hoặc gõ `/` để tìm thư trực tiếp kèm autocomplete.
+- **Thông báo hệ thống cho thư mới và mã OTP**:
+  - Tùy chỉnh trong **Settings > Notifications**: bật/tắt thông báo, chỉ nhận OTP và thư bảo mật, bật/tắt âm thanh và nút **Send Test Notification**.
+  - Tối đa 3 thông báo riêng cho mỗi lượt quét; trên 3 thư đủ điều kiện sẽ gộp thành 1 thông báo tổng hợp. Thông báo chỉ hiển thị mã OTP, số hộp thư và tên miền người gửi, không lộ mật khẩu hay nội dung thư.
+  - Trên macOS: dùng bản `.app` đã ký và cho phép ứng dụng trong **System Settings > Notifications**.
+  - Trên Windows: dùng WinRT Toast với AppUserModelID `ThuongTin.OutlookDesktop` (cần lối tắt Start Menu đăng ký cùng ID để đảm bảo hệ điều hành hiển thị toast; tham khảo [tài liệu Microsoft về AppUserModelID](https://learn.microsoft.com/en-us/windows/win32/shell/enable-desktop-toast-with-appusermodelid)).
 - **Kiểm tra định kỳ và giới hạn số luồng đồng thời**:
   - Cấu hình chu kỳ tự kiểm tra (Tắt, 1, 2, 5, 10, 15, 30, 60 phút), tự giữ phiên token sống mỗi 24 giờ và giới hạn toàn cục số luồng mạng chạy song song (`1` đến `64`, mặc định `8`), thay đổi nóng không cần khởi động lại.
   - Backoff lũy thừa theo từng tài khoản, tôn trọng `Retry-After` khi bị giới hạn 429.
 - **Bảo mật dữ liệu tại chỗ**:
   - **macOS**: Master DEK 256-bit lưu trong **macOS Keychain** (`com.thuongtin.outlook-desktop` / `vault-master-dek`, không đồng bộ iCloud); cơ sở dữ liệu tại `~/Library/Application Support/OutlookDesktop/mailbox.db` (quyền `0600`).
-  - **Windows**: Master DEK 256-bit bảo vệ bằng **Windows DPAPI** (`CryptProtectData` gắn entropy theo dịch vụ/tài khoản tại `%LOCALAPPDATA%\OutlookDesktop\vault.dpapi`); cơ sở dữ liệu tại `%LOCALAPPDATA%\OutlookDesktop\mailbox.db`.
+  - **Windows**: Master DEK 256-bit bảo vệ bằng **Windows DPAPI** (`CryptProtectData` tại `%LOCALAPPDATA%\OutlookDesktop\vault.dpapi`); cơ sở dữ liệu tại `%LOCALAPPDATA%\OutlookDesktop\mailbox.db`.
   - Toàn bộ refresh token, access token và mật khẩu (nếu chọn lưu) đều được mã hóa **AES-256-GCM** với AAD riêng theo từng email. Không ghi log dữ liệu nhạy cảm; chức năng xuất CSV luôn ẩn toàn bộ bí mật.
+
+## Phím tắt (Keyboard Shortcuts)
+
+| Phím tắt (macOS) | Phím tắt (Windows / Linux) | Phạm vi | Chức năng |
+| --- | --- | --- | --- |
+| `Cmd+K` | `Ctrl+K` | Mọi màn hình | Mở / đóng Bảng lệnh nhanh |
+| `Cmd+F` | `Ctrl+F` | Mọi màn hình | Trỏ nhanh vào ô lọc / ô tìm kiếm |
+| `Cmd+R` | `Ctrl+R` | Mọi màn hình | Kiểm tra hộp thư hiện tại (hoặc tất cả tài khoản đủ điều kiện) |
+| `Esc` | `Esc` | Mọi popup | Đóng lớp phủ trên cùng |
+| `↑` / `↓` | `↑` / `↓` | Bảng lệnh / Gợi ý tìm kiếm | Di chuyển lên / xuống giữa các kết quả |
+| `Enter` | `Enter` | Bảng lệnh / Gợi ý tìm kiếm | Thực thi mục đang chọn hoặc chạy tìm kiếm |
+| `Tab` | `Tab` | Gợi ý tìm kiếm / Chế độ Search Mail | Chấp nhận toán tử, địa chỉ, thư mục hoặc lịch sử đang chọn |
+| `/` | `/` | Bảng lệnh nhanh (ký tự đầu) | Chuyển thẳng sang chế độ tìm kiếm thư kèm autocomplete |
 
 ## Biên dịch từ mã nguồn
 
@@ -54,7 +88,7 @@ Tải trực tiếp bản dựng sẵn tại [GitHub Releases](https://github.co
 
 - Rust toolchain (`rustup`, Rust 1.89+, edition `2024`)
 - **macOS**: macOS 14+ (Apple Silicon `arm64`)
-- **Windows**: Windows 10/11 x64 với MSVC Build Tools (Visual Studio C++ workload)
+- **Windows**: Windows 10/11 x64 với MSVC Build Tools (Visual Studio C++ workload) và Windows SDK (chứa `fxc.exe` để biên dịch shader D3D11 cho bản release)
 
 ### Kiểm tra và chạy thử
 
@@ -81,25 +115,25 @@ cargo run --bin outlook-desktop -- --db /tmp/test-outlook.db --test-vault
 
 ### Đóng gói phát hành
 
-- **macOS** (yêu cầu chứng chỉ `Developer ID Application`):
+- **macOS** (truyền chứng chỉ qua biến môi trường `SIGN_IDENTITY`):
   ```bash
-  ./scripts/package-macos.sh
+  SIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" ./scripts/package-macos.sh
   ```
-- **Windows** (PowerShell):
+- **Windows** (PowerShell trên Windows):
   ```powershell
-  .\scripts\package-windows.ps1 -Version "0.1.0"
+  .\scripts\package-windows.ps1 -Version "0.2.0"
   ```
 
 ## Kiến trúc mã nguồn
 
 Xem chi tiết thiết kế tại [docs/DESIGN.md](docs/DESIGN.md).
 
-- `crates/outlook-core`: mô hình dữ liệu, bộ phân tích import, máy trạng thái đăng nhập 7 trạng thái, nhận diện OTP đa ngôn ngữ, `SecretString` tự xóa bộ nhớ.
-- `crates/outlook-store`: lưu trữ SQLite + FTS5 qua `rusqlite` (`bundled`), mã hóa AES-256-GCM gắn macOS Keychain / Windows DPAPI.
+- `crates/outlook-core`: mô hình dữ liệu, bộ phân tích import, máy trạng thái đăng nhập 7 trạng thái, tìm kiếm truy vấn/fuzzy, nhận diện OTP đa ngôn ngữ, `SecretString` tự xóa bộ nhớ.
+- `crates/outlook-store`: lưu trữ SQLite + FTS5 qua `rusqlite` (`bundled`), chỉ mục `contact_index`, mã hóa AES-256-GCM gắn macOS Keychain / Windows DPAPI.
 - `crates/outlook-auth`: OAuth2 Thunderbird (refresh không scope, loopback PKCE S256, Device Code Flow, phân loại `AADSTS`).
 - `crates/outlook-mail`: tầng giao thức kép Microsoft Graph và IMAP XOAUTH2, giải mã MIME và lọc HTML an toàn.
 - `crates/outlook-scheduler`: bộ giới hạn luồng đồng thời động, khóa chống trùng theo tài khoản, lịch kiểm tra định kỳ và backoff.
-- `crates/outlook-app`: giao diện native GPUI + `gpui-kit 1.1.0`.
+- `crates/outlook-app`: giao diện native GPUI + `gpui-kit 1.1.0`, bảng lệnh nhanh, gợi ý tìm kiếm và thông báo hệ thống.
 
 ## Giấy phép
 

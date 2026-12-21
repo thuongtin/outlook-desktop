@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use gpui_kit::component::input::{InputState, TextareaState};
+use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::table::TableState;
 use gpui_kit::component::*;
@@ -11,7 +11,12 @@ use outlook_core::{
     Account, AccountStatus, AppSettings, Folder, MessageDetail, MessageSummary, SearchQuery,
 };
 
+use crate::autocomplete::AutocompleteState;
 use crate::bridge::{BackendHandle, UiNotification};
+use crate::keybindings::{
+    CTX_APP, CheckCurrentAccount, DismissOverlay, FocusSearchOrFilter, ToggleCommandPalette,
+};
+use crate::palette::{CommandPaletteState, PaletteMode};
 use crate::views;
 use crate::views::accounts_table::AccountsTableDelegate;
 
@@ -37,7 +42,13 @@ pub struct LaunchOptions {
     pub db_path: Option<PathBuf>,
     pub use_test_vault: bool,
     pub demo_seed: bool,
+    pub allow_test_notification: bool,
     pub open_import_modal: bool,
+    pub open_palette: bool,
+    pub palette_mail_search: bool,
+    pub palette_query: Option<String>,
+    pub search_query: Option<String>,
+    pub open_autocomplete: bool,
     pub initial_tab: NavTab,
 }
 
@@ -57,6 +68,7 @@ pub enum ActiveLoginBanner {
 
 pub struct OutlookAppView {
     pub backend: BackendHandle,
+    pub focus_handle: FocusHandle,
     pub active_tab: NavTab,
     pub accounts: Vec<Account>,
     pub accounts_table: Entity<TableState<AccountsTableDelegate>>,
@@ -65,6 +77,16 @@ pub struct OutlookAppView {
     pub quick_add_email_input: Entity<InputState>,
     pub show_quick_add: bool,
     _subscriptions: Vec<Subscription>,
+
+    // Quick command palette state (Cmd+K / Ctrl+K)
+    pub palette_input: Entity<InputState>,
+    pub palette: CommandPaletteState,
+    pub palette_scroll: ScrollHandle,
+    pub palette_mail_scroll: ScrollHandle,
+    pub palette_debounce_gen: u64,
+    pub palette_synced_query: String,
+    pub palette_synced_cursor: usize,
+    pub palette_synced_mode: PaletteMode,
 
     // Import modal state
     pub show_import_modal: bool,
@@ -90,6 +112,13 @@ pub struct OutlookAppView {
 
     // Search state
     pub search_input: Entity<InputState>,
+    pub search_autocomplete: AutocompleteState,
+    pub search_ac_scroll: ScrollHandle,
+    pub search_debounce_gen: u64,
+    pub search_ac_debounce_gen: u64,
+    pub search_ac_synced_query: String,
+    pub search_ac_synced_cursor: usize,
+    pub search_last_ms: Option<u64>,
     pub search_account_id: Option<i64>,
     pub search_otp_only: bool,
     pub search_unread_only: bool,
@@ -130,11 +159,19 @@ impl OutlookAppView {
             )
         });
         let search_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Search subject, sender, body, OTP...")
+            InputState::new(window, cx).placeholder(
+                "Search mail or use from:, to:, subject:, has:otp, is:unread, before:, after:...",
+            )
+        });
+        let palette_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(
+                "Jump to account, folder, screen, action — or type / to search mail...",
+            )
         });
         let mailbox_account_search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Search accounts (10,000+ supported)...")
         });
+        let focus_handle = cx.focus_handle();
 
         let settings = backend.load_settings();
         let accounts = backend.list_accounts();
@@ -160,6 +197,20 @@ impl OutlookAppView {
             cx.subscribe(&selection_events, |_, _, _, cx| {
                 cx.notify();
             }),
+            cx.subscribe_in(
+                &search_input,
+                window,
+                |this, input, event: &InputEvent, window, cx| {
+                    this.on_search_input_event(input, event, window, cx);
+                },
+            ),
+            cx.subscribe_in(
+                &palette_input,
+                window,
+                |this, input, event: &InputEvent, window, cx| {
+                    this.on_palette_input_event(input, event, window, cx);
+                },
+            ),
         ];
         let selected_account_id = accounts.first().map(|a| a.id);
         let folders = selected_account_id
@@ -197,6 +248,7 @@ impl OutlookAppView {
         let mut view = Self {
             max_threads: settings.max_concurrent_threads,
             backend,
+            focus_handle,
             active_tab: opts.initial_tab,
             accounts,
             accounts_table,
@@ -205,6 +257,14 @@ impl OutlookAppView {
             quick_add_email_input,
             show_quick_add: false,
             _subscriptions: subscriptions,
+            palette_input,
+            palette: CommandPaletteState::default(),
+            palette_scroll: ScrollHandle::new(),
+            palette_mail_scroll: ScrollHandle::new(),
+            palette_debounce_gen: 0,
+            palette_synced_query: String::new(),
+            palette_synced_cursor: 0,
+            palette_synced_mode: PaletteMode::All,
             show_import_modal: opts.open_import_modal,
             import_input,
             import_tokens_dir: None,
@@ -227,6 +287,13 @@ impl OutlookAppView {
             mailbox_otp_only: false,
             body_view_mode: BodyViewMode::Rich,
             search_input,
+            search_autocomplete: AutocompleteState::default(),
+            search_ac_scroll: ScrollHandle::new(),
+            search_debounce_gen: 0,
+            search_ac_debounce_gen: 0,
+            search_ac_synced_query: String::new(),
+            search_ac_synced_cursor: 0,
+            search_last_ms: None,
             search_account_id: None,
             search_otp_only: false,
             search_unread_only: false,
@@ -251,6 +318,37 @@ impl OutlookAppView {
                  bad-line|pw|M.Cshort|9e5f94bc-e8a4-4e73-b8be-63364c29d753|r2",
                 ImportParseOptions::default(),
             );
+        }
+        if let Some(sq) = opts.search_query.clone() {
+            view.search_input.update(cx, |inp, cx| {
+                inp.replace_all(sq, window, cx);
+            });
+            view.run_timed_local_search(cx);
+        }
+        if opts.open_autocomplete {
+            view.active_tab = NavTab::Search;
+            view.search_autocomplete.open = true;
+            view.refresh_search_autocomplete(cx);
+            view.search_input
+                .update(cx, |inp, cx| inp.focus(window, cx));
+        }
+        if opts.open_palette {
+            let mode = if opts.palette_mail_search {
+                PaletteMode::SearchMail
+            } else {
+                PaletteMode::All
+            };
+            view.palette.open_with_mode(mode);
+            if let Some(pq) = opts.palette_query.clone() {
+                view.palette_input.update(cx, |inp, cx| {
+                    inp.replace_all(pq, window, cx);
+                });
+            }
+            view.refresh_palette_items(cx);
+            view.palette_input
+                .update(cx, |inp, cx| inp.focus(window, cx));
+        } else if !opts.open_autocomplete {
+            view.focus_handle.focus(window, cx);
         }
         view
     }
@@ -368,7 +466,7 @@ impl OutlookAppView {
             self.search_server_ids.clear();
             self.server_search_query = None;
         }
-        let mut merged = self.backend.search_local(&SearchQuery {
+        let search_query = SearchQuery {
             text: q,
             account_id: self.search_account_id,
             folder_id: None,
@@ -377,26 +475,23 @@ impl OutlookAppView {
             has_attachments: self.search_has_attachments,
             limit: 150,
             include_server: false,
-        });
+        };
+        let mut merged = self.backend.search_local(&search_query);
         let mut seen: std::collections::HashSet<i64> = merged.iter().map(|m| m.id).collect();
-        for hit in &self.server_search_hits {
-            if self
-                .search_account_id
-                .is_some_and(|aid| hit.account_id != aid)
-            {
-                continue;
-            }
-            if self.search_otp_only && hit.otp_code.is_none() && hit.priority != "high" {
-                continue;
-            }
-            if self.search_unread_only && hit.is_read {
-                continue;
-            }
-            if self.search_has_attachments && !hit.has_attachments {
-                continue;
-            }
-            if seen.insert(hit.id) {
-                merged.push(hit.clone());
+        let candidate_ids: Vec<i64> = self
+            .server_search_hits
+            .iter()
+            .filter(|h| !seen.contains(&h.id))
+            .map(|h| h.id)
+            .collect();
+        if !candidate_ids.is_empty() {
+            let allowed = self
+                .backend
+                .filter_message_ids_matching_query(&candidate_ids, &search_query);
+            for hit in &self.server_search_hits {
+                if allowed.contains(&hit.id) && seen.insert(hit.id) {
+                    merged.push(hit.clone());
+                }
             }
         }
         merged.sort_by_key(|m| std::cmp::Reverse(m.received_at));
@@ -649,6 +744,21 @@ impl Render for OutlookAppView {
         );
 
         let mut root = div()
+            .id("outlook-app-root")
+            .key_context(CTX_APP)
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &ToggleCommandPalette, window, cx| {
+                this.toggle_command_palette(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FocusSearchOrFilter, window, cx| {
+                this.focus_search_or_filter(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CheckCurrentAccount, window, cx| {
+                this.check_current_account_shortcut(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &DismissOverlay, window, cx| {
+                this.dismiss_top_overlay(window, cx);
+            }))
             .v_flex()
             .size_full()
             .bg(bg)
@@ -691,6 +801,12 @@ impl Render for OutlookAppView {
 
         if self.show_import_modal {
             root = root.child(views::import_modal::render_import_modal(self, window, cx));
+        }
+
+        if self.palette.open {
+            root = root.child(views::command_palette::render_command_palette(
+                self, window, cx,
+            ));
         }
 
         root
