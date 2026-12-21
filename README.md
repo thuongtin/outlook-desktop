@@ -6,8 +6,8 @@
 
 Tải bản dựng sẵn tại [GitHub Releases](https://github.com/thuongtin/outlook-desktop/releases):
 
-- **macOS (Apple Silicon arm64)**: `Outlook-Desktop-v0.2.0-macos-arm64.dmg` (đã ký mã và công chứng Apple). Mở tệp `.dmg` và kéo **Outlook Desktop.app** vào thư mục **Applications**.
-- **Windows (x64)**: `Outlook-Desktop-v0.2.0-windows-x64.zip` (chưa ký mã số / unsigned). Giải nén và chạy `outlook-desktop.exe`.
+- **macOS (Apple Silicon arm64)**: `Outlook-Desktop-v0.2.1-macos-arm64.dmg` (đã ký mã và công chứng Apple). Mở tệp `.dmg` và kéo **Outlook Desktop.app** vào thư mục **Applications**.
+- **Windows (x64)**: `Outlook-Desktop-v0.2.1-windows-x64.zip` (chưa ký mã số / unsigned). Giải nén và chạy `outlook-desktop.exe`.
   - **Lưu ý Windows SmartScreen**: Do bản Windows chưa có chứng chỉ ký mã thương mại, Windows Defender SmartScreen có thể hiển thị cảnh báo "Windows protected your PC" khi mở lần đầu. Bấm **More info** rồi chọn **Run anyway** để chạy ứng dụng.
   - **Thông báo trên Windows**: Ứng dụng dùng WinRT Toast với AppUserModelID `ThuongTin.OutlookDesktop`. Khi chạy tệp `.exe` rời chưa cài đặt, Windows có thể không hiển thị toast cho đến khi tạo lối tắt (shortcut) trong Start Menu có gắn AppUserModelID `ThuongTin.OutlookDesktop` (xem hướng dẫn chi tiết trong tệp `README.txt` đi kèm gói `.zip` hoặc mục Thông báo hệ thống bên dưới).
 - Đối chiếu mã kiểm tra toàn vẹn bằng tệp `SHA256SUMS.txt` đi kèm bản phát hành:
@@ -16,7 +16,7 @@ Tải bản dựng sẵn tại [GitHub Releases](https://github.com/thuongtin/ou
   shasum -a 256 -c SHA256SUMS.txt
 
   # Windows PowerShell
-  Get-FileHash .\Outlook-Desktop-v0.2.0-windows-x64.zip -Algorithm SHA256
+  Get-FileHash .\Outlook-Desktop-v0.2.1-windows-x64.zip -Algorithm SHA256
   ```
 
 ## Ảnh chụp màn hình

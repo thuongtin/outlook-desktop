@@ -6,13 +6,13 @@ use gpui_kit::component::table::TableState;
 use gpui_kit::component::*;
 use gpui_kit::*;
 use outlook_auth::DeviceCodeChallenge;
-use outlook_core::import::{ImportParseOptions, ImportParseResult, parse_import_text};
 use outlook_core::{
     Account, AccountStatus, AppSettings, Folder, MessageDetail, MessageSummary, SearchQuery,
 };
 
 use crate::autocomplete::AutocompleteState;
 use crate::bridge::{BackendHandle, UiNotification};
+use crate::import_state::ImportModalState;
 use crate::keybindings::{
     CTX_APP, CheckCurrentAccount, DismissOverlay, FocusSearchOrFilter, ToggleCommandPalette,
 };
@@ -89,13 +89,8 @@ pub struct OutlookAppView {
     pub palette_synced_mode: PaletteMode,
 
     // Import modal state
-    pub show_import_modal: bool,
+    pub import_modal: ImportModalState,
     pub import_input: Entity<TextareaState>,
-    pub import_tokens_dir: Option<PathBuf>,
-    pub import_replace_existing: bool,
-    pub import_keep_passwords: bool,
-    pub import_preview: ImportParseResult,
-    pub import_override_error: Option<String>,
 
     // Mailbox state
     pub selected_account_id: Option<i64>,
@@ -154,9 +149,12 @@ impl OutlookAppView {
         let quick_add_email_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("user@outlook.com"));
         let import_input = cx.new(|cx| {
-            TextareaState::new(window, cx).auto_grow(6, 10).placeholder(
-                "email|password|refresh_token|client_id|alias  OR  email|password  OR  email",
-            )
+            TextareaState::new(window, cx)
+                .rows(5)
+                .soft_wrap(false)
+                .placeholder(
+                    "email|password|refresh_token|client_id|alias  OR  email|password  OR  email",
+                )
         });
         let search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(
@@ -209,6 +207,13 @@ impl OutlookAppView {
                 window,
                 |this, input, event: &InputEvent, window, cx| {
                     this.on_palette_input_event(input, event, window, cx);
+                },
+            ),
+            cx.subscribe_in(
+                &import_input,
+                window,
+                |this, input, event: &InputEvent, window, cx| {
+                    this.on_import_input_event(input, event, window, cx);
                 },
             ),
         ];
@@ -265,16 +270,8 @@ impl OutlookAppView {
             palette_synced_query: String::new(),
             palette_synced_cursor: 0,
             palette_synced_mode: PaletteMode::All,
-            show_import_modal: opts.open_import_modal,
+            import_modal: ImportModalState::new(opts.open_import_modal),
             import_input,
-            import_tokens_dir: None,
-            import_replace_existing: false,
-            import_keep_passwords: false,
-            import_preview: ImportParseResult {
-                accounts: vec![],
-                errors: vec![],
-            },
-            import_override_error: None,
             selected_account_id,
             mailbox_picker_open: false,
             mailbox_account_search_input,
@@ -312,11 +309,10 @@ impl OutlookAppView {
             status_banner: None,
         };
         if opts.demo_seed && opts.open_import_modal {
-            view.import_preview = parse_import_text(
+            view.import_modal.seed_demo_preview(
                 "alex.chen@outlook.com|demo|M.C501_BAY_demo_0123456789abcdefghijklmnopqrstuvwxyz|9e5f94bc-e8a4-4e73-b8be-63364c29d753|r1\n\
                  new.user@hotmail.com\n\
                  bad-line|pw|M.Cshort|9e5f94bc-e8a4-4e73-b8be-63364c29d753|r2",
-                ImportParseOptions::default(),
             );
         }
         if let Some(sq) = opts.search_query.clone() {
@@ -502,24 +498,6 @@ impl OutlookAppView {
         {
             self.search_selected_id = self.search_results.first().map(|m| m.id);
         }
-    }
-
-    pub fn recompute_import_preview(&mut self, cx: &App) {
-        let raw = self.import_input.read(cx).value().to_string();
-        let mut parsed = parse_import_text(
-            &raw,
-            ImportParseOptions {
-                allow_custom_client_id: self.settings.allow_custom_client_id,
-                keep_passwords: self.import_keep_passwords,
-            },
-        );
-        self.import_override_error = None;
-        if let Some(dir) = &self.import_tokens_dir
-            && let Err(e) = outlook_core::apply_token_overrides(&mut parsed.accounts, dir)
-        {
-            self.import_override_error = Some(e);
-        }
-        self.import_preview = parsed;
     }
 
     pub fn open_mailbox_for_account(&mut self, account_id: i64, cx: &mut Context<Self>) {
@@ -799,7 +777,7 @@ impl Render for OutlookAppView {
                     .child(status_right),
             );
 
-        if self.show_import_modal {
+        if self.import_modal.open {
             root = root.child(views::import_modal::render_import_modal(self, window, cx));
         }
 

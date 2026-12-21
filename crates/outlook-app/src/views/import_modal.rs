@@ -1,14 +1,31 @@
+use std::sync::Arc;
+
 use gpui_kit::component::button::*;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::Textarea;
 use gpui_kit::component::notification::Notification;
-use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::scroll::{ScrollableElement, Scrollbar};
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::*;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
+use crate::import_state::{PreviewFilter, PreviewRow, filtered_row_count_for, preview_row_at};
 use crate::state::OutlookAppView;
+
+const INPUT_AREA_HEIGHT_PX: f32 = 112.0;
+const PREVIEW_TABLE_HEIGHT_PX: f32 = 168.0;
+const PREVIEW_ROW_HEIGHT_PX: f32 = 28.0;
+
+fn format_byte_size(bytes: usize) -> String {
+    if bytes >= 1_048_576 {
+        format!("{:.1} MB", bytes as f64 / 1_048_576.0)
+    } else if bytes >= 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
 
 pub fn render_import_modal(
     view: &OutlookAppView,
@@ -20,61 +37,91 @@ pub fn render_import_modal(
     let border = theme.border;
     let muted = theme.muted_foreground;
     let secondary = theme.secondary;
+    let mono_font = theme.mono_font_family.clone();
 
-    let valid_count = view.import_preview.accounts.len();
-    let err_count = view.import_preview.errors.len();
+    let modal = &view.import_modal;
+    let valid_count = modal.preview.accounts.len();
+    let err_count = modal.preview.errors.len();
+    let total_parsed = valid_count + err_count;
+    let filtered_count = modal.filtered_row_count();
+    let has_input = modal.has_input();
+    let masked_visible = modal.is_masked_summary_visible();
+    let is_parsing = modal.is_parsing;
+    let is_importing = modal.is_importing();
+    let active_filter = modal.preview_filter;
 
-    let mut preview_rows = div().v_flex().gap_1();
-    for acct in view.import_preview.accounts.iter().take(40) {
-        let status_badge = if acct.refresh_token.is_some() {
-            Tag::success().rounded_full().child("Ready (with token)")
-        } else {
-            Tag::info().rounded_full().child("Needs login")
-        };
-        preview_rows = preview_rows.child(
-            div()
-                .h_flex()
-                .items_center()
-                .justify_between()
-                .px_3()
-                .py_1()
-                .border_b_1()
-                .border_color(border)
-                .text_xs()
-                .child(
-                    div()
-                        .w(px(40.))
-                        .text_color(muted)
-                        .child(acct.line.to_string()),
-                )
-                .child(div().w(px(230.)).truncate().child(acct.email.clone()))
-                .child(div().flex_1().text_color(muted).child(acct.format.label()))
-                .child(status_badge),
-        );
-    }
-    for err in view.import_preview.errors.iter().take(40) {
-        preview_rows = preview_rows.child(
-            div()
-                .h_flex()
-                .items_center()
-                .justify_between()
-                .px_3()
-                .py_1()
-                .border_b_1()
-                .border_color(border)
-                .text_xs()
-                .child(div().w(px(40.)).child(err.line.to_string()))
-                .child(div().w(px(230.)).text_color(muted).child("(line redacted)"))
-                .child(div().flex_1().child(err.reason.clone()))
-                .child(Tag::danger().rounded_full().child("Rejected")),
-        );
-    }
-
-    let tokens_dir_label = view
-        .import_tokens_dir
+    let tokens_dir_label = modal
+        .tokens_dir
         .as_ref()
         .map(|p| format!("Tokens dir: {}", p.display()))
         .unwrap_or_else(|| "Optional: tokens/<email>.json override".into());
+
+    let preview_title = if is_parsing {
+        format!("Parse Preview ({valid_count} valid, {err_count} rejected) · Parsing...")
+    } else if let Some(ms) = modal.last_parse_ms {
+        format!("Parse Preview ({valid_count} valid, {err_count} rejected) · {ms:.1} ms")
+    } else {
+        format!("Parse Preview ({valid_count} valid, {err_count} rejected)")
+    };
+
+    let input_section = if masked_visible {
+        render_masked_summary_box(view, border, secondary, muted, mono_font.clone(), cx)
+    } else {
+        render_raw_editor_box(view, mono_font, cx)
+    };
+
+    let preview_body: AnyElement = if filtered_count == 0 {
+        let empty_msg = if is_parsing {
+            "Parsing account lines in the background..."
+        } else if !has_input {
+            "Paste account lines above or choose a .txt file to preview."
+        } else {
+            "No rows match the selected filter."
+        };
+        div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_xs()
+            .text_color(muted)
+            .child(empty_msg)
+            .into_any_element()
+    } else {
+        let preview_arc = Arc::clone(&modal.preview);
+        div()
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .child(
+                uniform_list(
+                    "import-preview-list",
+                    filtered_count,
+                    move |range, _window, _cx| {
+                        let mut items = Vec::with_capacity(range.len());
+                        for ix in range {
+                            let Some(row) = preview_row_at(&preview_arc, active_filter, ix) else {
+                                continue;
+                            };
+                            items.push(render_preview_row(row, border, muted));
+                        }
+                        items
+                    },
+                )
+                .track_scroll(&modal.preview_scroll)
+                .size_full(),
+            )
+            .child(Scrollbar::vertical(&modal.preview_scroll))
+            .into_any_element()
+    };
+
+    let confirm_label = if is_importing {
+        "Importing...".to_owned()
+    } else if is_parsing {
+        "Import Valid...".to_owned()
+    } else {
+        format!("Import {valid_count} Valid")
+    };
 
     div()
         .absolute()
@@ -83,238 +130,577 @@ pub fn render_import_modal(
         .flex()
         .items_center()
         .justify_center()
+        .p_4()
         .child(
             div()
                 .v_flex()
-                .w(px(760.))
-                .max_h(px(500.))
-                .overflow_y_scrollbar()
+                .w(px(780.))
+                .max_w_full()
+                .max_h_full()
+                .overflow_hidden()
                 .rounded_xl()
                 .bg(bg)
                 .border_1()
                 .border_color(border)
-                .p_4()
-                .gap_2()
                 .child(
                     div()
                         .v_flex()
+                        .flex_shrink_0()
+                        .px_4()
+                        .pt_4()
+                        .pb_2()
                         .gap_1()
-                        .child(div().text_lg().font_semibold().child("Import Outlook Accounts"))
+                        .child(
+                            div()
+                                .text_lg()
+                                .font_semibold()
+                                .child("Import Outlook Accounts"),
+                        )
                         .child(div().text_xs().text_color(muted).child(
-                            "Paste account lines or choose outlook.txt. Supports with-token and without-token formats.",
+                            "Paste account lines or choose outlook.txt. Passwords and refresh tokens are masked by default.",
                         )),
                 )
                 .child(
                     div()
-                        .h_flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            Button::new("imp-pick-file")
-                                .outline()
-                                .small()
-                                .label("Choose .txt File...")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    if let Some(path) = rfd::FileDialog::new()
-                                        .add_filter("Text files", &["txt", "csv"])
-                                        .pick_file()
-                                    {
-                                        match std::fs::read_to_string(&path) {
-                                            Ok(text) => {
-                                                this.import_input.update(cx, |inp, cx| {
-                                                    inp.set_value(text, window, cx);
-                                                });
-                                                this.recompute_import_preview(cx);
-                                                cx.notify();
-                                            }
-                                            Err(e) => {
-                                                window.push_notification(
-                                                    Notification::error(format!(
-                                                        "Failed to read file: {e}"
-                                                    )),
-                                                    cx,
-                                                );
-                                            }
-                                        }
-                                    }
-                                })),
-                        )
-                        .child(
-                            Button::new("imp-pick-tokens-dir")
-                                .outline()
-                                .small()
-                                .label("Override Tokens Dir...")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                                        this.import_tokens_dir = Some(dir);
-                                        this.recompute_import_preview(cx);
-                                        cx.notify();
-                                    }
-                                })),
-                        )
-                        .child(
-                            Button::new("imp-parse-btn")
-                                .outline()
-                                .small()
-                                .label("Validate / Preview")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.recompute_import_preview(cx);
-                                    cx.notify();
-                                })),
-                        )
-                        .child(div().text_xs().text_color(muted).truncate().child(tokens_dir_label)),
-                )
-                .child(div().h(px(92.)).child(Textarea::new(&view.import_input)))
-                .child(
-                    div()
-                        .h_flex()
-                        .items_center()
-                        .justify_between()
-                        .child(div().text_xs().font_semibold().child(format!(
-                            "Parse Preview ({valid_count} valid, {err_count} rejected)"
-                        )))
-                        .when_some(view.import_override_error.clone(), |el, err| {
-                            el.child(Tag::danger().child(err))
-                        }),
-                )
-                .child(
-                    div()
-                        .v_flex()
-                        .h(px(130.))
-                        .rounded_md()
-                        .border_1()
-                        .border_color(border)
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .overflow_y_scrollbar()
                         .child(
                             div()
-                                .h_flex()
-                                .px_3()
+                                .v_flex()
+                                .w_full()
+                                .px_4()
                                 .py_1()
-                                .bg(secondary)
-                                .border_b_1()
-                                .border_color(border)
-                                .text_xs()
-                                .font_semibold()
-                                .text_color(muted)
-                                .child(div().w(px(40.)).child("LINE"))
-                                .child(div().w(px(230.)).child("ACCOUNT"))
-                                .child(div().flex_1().child("DETECTED FORMAT / REASON"))
-                                .child(div().w(px(120.)).child("RESULT")),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_h_0()
-                                .overflow_y_scrollbar()
-                                .child(preview_rows),
-                        ),
-                )
-                .child(
-                    div()
-                        .v_flex()
-                        .gap_2()
-                        .child(
-                            Checkbox::new("imp-chk-replace")
-                                .checked(view.import_replace_existing)
-                                .label("Replace refresh tokens for existing accounts (OFF by default to protect rotated tokens)")
-                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                    this.import_replace_existing = *checked;
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            Checkbox::new("imp-chk-passwords")
-                                .checked(view.import_keep_passwords)
-                                .label("Store imported passwords encrypted in Vault for login copy helper (OFF by default: discard)")
-                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                    this.import_keep_passwords = *checked;
-                                    this.recompute_import_preview(cx);
-                                    cx.notify();
-                                })),
+                                .gap_2()
+                                .child(render_toolbar(view, muted, tokens_dir_label, cx))
+                                .child(input_section)
+                                .child(
+                                    div()
+                                        .h_flex()
+                                        .flex_shrink_0()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_semibold()
+                                                .truncate()
+                                                .child(preview_title),
+                                        )
+                                        .child(
+                                            div()
+                                                .h_flex()
+                                                .flex_shrink_0()
+                                                .items_center()
+                                                .gap_1()
+                                                .when_some(
+                                                    modal.override_error.clone(),
+                                                    |el, err| el.child(Tag::danger().child(err)),
+                                                )
+                                                .child(render_filter_button(
+                                                    "imp-filter-all",
+                                                    format!("All ({total_parsed})"),
+                                                    active_filter == PreviewFilter::All,
+                                                    PreviewFilter::All,
+                                                    cx,
+                                                ))
+                                                .child(render_filter_button(
+                                                    "imp-filter-valid",
+                                                    format!("Valid ({valid_count})"),
+                                                    active_filter == PreviewFilter::Valid,
+                                                    PreviewFilter::Valid,
+                                                    cx,
+                                                ))
+                                                .child(render_filter_button(
+                                                    "imp-filter-rejected",
+                                                    format!("Rejected ({err_count})"),
+                                                    active_filter == PreviewFilter::Rejected,
+                                                    PreviewFilter::Rejected,
+                                                    cx,
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .v_flex()
+                                        .flex_shrink_0()
+                                        .h(px(PREVIEW_TABLE_HEIGHT_PX))
+                                        .rounded_md()
+                                        .border_1()
+                                        .border_color(border)
+                                        .overflow_hidden()
+                                        .child(
+                                            div()
+                                                .h_flex()
+                                                .flex_shrink_0()
+                                                .h(px(26.))
+                                                .items_center()
+                                                .px_3()
+                                                .bg(secondary)
+                                                .border_b_1()
+                                                .border_color(border)
+                                                .text_xs()
+                                                .font_semibold()
+                                                .text_color(muted)
+                                                .child(div().w(px(52.)).flex_shrink_0().child("LINE"))
+                                                .child(
+                                                    div()
+                                                        .w(px(230.))
+                                                        .flex_shrink_0()
+                                                        .child("ACCOUNT"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .child("DETECTED FORMAT / REASON"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .w(px(136.))
+                                                        .flex_shrink_0()
+                                                        .flex()
+                                                        .justify_end()
+                                                        .child("RESULT"),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_h_0()
+                                                .w_full()
+                                                .overflow_hidden()
+                                                .child(preview_body),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .v_flex()
+                                        .flex_shrink_0()
+                                        .pb_1()
+                                        .gap_1()
+                                        .child(
+                                            Checkbox::new("imp-chk-replace")
+                                                .checked(modal.replace_existing)
+                                                .disabled(is_importing)
+                                                .label("Replace refresh tokens for existing accounts (OFF by default to protect rotated tokens)")
+                                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                                    if this.import_modal.is_importing() {
+                                                        return;
+                                                    }
+                                                    this.import_modal.replace_existing = *checked;
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            Checkbox::new("imp-chk-passwords")
+                                                .checked(modal.keep_passwords)
+                                                .disabled(is_importing)
+                                                .label("Store imported passwords encrypted in Vault for login copy helper (OFF by default: discard)")
+                                                .on_click(cx.listener(|this, checked: &bool, window, cx| {
+                                                    if this.import_modal.is_importing() {
+                                                        return;
+                                                    }
+                                                    this.import_modal.keep_passwords = *checked;
+                                                    this.schedule_import_parse(0, window, cx);
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                ),
                         ),
                 )
                 .child(
                     div()
                         .h_flex()
+                        .flex_shrink_0()
                         .items_center()
                         .justify_between()
+                        .px_4()
                         .pt_2()
+                        .pb_4()
                         .border_t_1()
                         .border_color(border)
                         .child(
                             div()
                                 .text_xs()
                                 .text_color(muted)
+                                .truncate()
                                 .child("Tokens are AES-256-GCM encrypted using macOS Keychain master key."),
                         )
                         .child(
                             div()
                                 .h_flex()
+                                .flex_shrink_0()
                                 .gap_2()
                                 .child(
                                     Button::new("imp-cancel")
                                         .outline()
                                         .small()
+                                        .disabled(is_importing)
                                         .label("Cancel")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.show_import_modal = false;
-                                            cx.notify();
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            if this.import_modal.is_importing() {
+                                                return;
+                                            }
+                                            this.close_import_modal(window, cx);
                                         })),
                                 )
                                 .child(
                                     Button::new("imp-confirm")
                                         .primary()
                                         .small()
-                                        .label(format!("Import {valid_count} Valid"))
+                                        .disabled(is_importing || (!has_input && filtered_row_count_for(&modal.preview, PreviewFilter::Valid) == 0))
+                                        .label(confirm_label)
                                         .on_click(cx.listener(|this, _, window, cx| {
-                                            this.recompute_import_preview(cx);
-                                            if this.import_override_error.is_some() {
-                                                window.push_notification(
-                                                    Notification::error(
-                                                        "Fix token override error before importing",
-                                                    ),
-                                                    cx,
-                                                );
-                                                return;
-                                            }
-                                            let accounts = this.import_preview.accounts.clone();
-                                            if accounts.is_empty() {
-                                                window.push_notification(
-                                                    Notification::warning("No valid accounts to import"),
-                                                    cx,
-                                                );
-                                                return;
-                                            }
-                                            match this.backend.import_accounts(
-                                                &accounts,
-                                                this.import_replace_existing,
-                                            ) {
-                                                Ok(sum) => {
-                                                    this.show_import_modal = false;
-                                                    this.import_input.update(cx, |inp, cx| {
-                                                        inp.set_value("", window, cx);
-                                                    });
-                                                    this.refresh_from_store(cx);
-                                                    window.push_notification(
-                                                        Notification::success(format!(
-                                                            "Imported {}, replaced {}, skipped {}",
-                                                            sum.imported, sum.replaced, sum.skipped
-                                                        )),
-                                                        cx,
-                                                    );
-                                                }
-                                                Err(e) => {
-                                                    window.push_notification(
-                                                        Notification::error(format!(
-                                                            "Import failed: {e}"
-                                                        )),
-                                                        cx,
-                                                    );
-                                                }
-                                            }
+                                            this.confirm_import_accounts(window, cx);
                                         })),
                                 ),
                         ),
                 ),
         )
         .into_any_element()
+}
+
+fn render_toolbar(
+    view: &OutlookAppView,
+    muted: Hsla,
+    tokens_dir_label: String,
+    cx: &mut Context<OutlookAppView>,
+) -> AnyElement {
+    let modal = &view.import_modal;
+    let has_input = modal.has_input();
+    let show_raw = modal.show_raw_editor;
+    let is_importing = modal.is_importing();
+
+    div()
+        .h_flex()
+        .flex_shrink_0()
+        .items_center()
+        .gap_2()
+        .child(
+            Button::new("imp-pick-file")
+                .outline()
+                .small()
+                .disabled(is_importing)
+                .label("Choose .txt File...")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    if this.import_modal.is_importing() {
+                        return;
+                    }
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("Text files", &["txt", "csv"])
+                        .pick_file()
+                    {
+                        match std::fs::read_to_string(&path) {
+                            Ok(text) => {
+                                this.load_import_raw_text(text, true, 0, window, cx);
+                            }
+                            Err(e) => {
+                                window.push_notification(
+                                    Notification::error(format!("Failed to read file: {e}")),
+                                    cx,
+                                );
+                            }
+                        }
+                    }
+                })),
+        )
+        .child(
+            Button::new("imp-paste-btn")
+                .outline()
+                .small()
+                .disabled(is_importing)
+                .label(if has_input {
+                    "Paste / Replace"
+                } else {
+                    "Paste Clipboard"
+                })
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.paste_import_from_clipboard(window, cx);
+                })),
+        )
+        .when(has_input || show_raw, |el| {
+            el.child(
+                Button::new("imp-toggle-raw")
+                    .outline()
+                    .small()
+                    .disabled(is_importing)
+                    .label(if show_raw {
+                        "Mask / Hide Raw"
+                    } else {
+                        "Show / Edit Raw"
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if this.import_modal.is_importing() {
+                            return;
+                        }
+                        this.toggle_import_raw_editor(window, cx);
+                    })),
+            )
+            .child(
+                Button::new("imp-clear-btn")
+                    .outline()
+                    .small()
+                    .disabled(is_importing)
+                    .label("Clear")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.clear_import_modal(window, cx);
+                    })),
+            )
+        })
+        .child(
+            Button::new("imp-pick-tokens-dir")
+                .outline()
+                .small()
+                .disabled(is_importing)
+                .label("Override Tokens Dir...")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    if this.import_modal.is_importing() {
+                        return;
+                    }
+                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                        this.import_modal.tokens_dir = Some(dir);
+                        this.schedule_import_parse(0, window, cx);
+                        cx.notify();
+                    }
+                })),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_xs()
+                .text_color(muted)
+                .truncate()
+                .child(tokens_dir_label),
+        )
+        .into_any_element()
+}
+
+fn render_masked_summary_box(
+    view: &OutlookAppView,
+    border: Hsla,
+    secondary: Hsla,
+    muted: Hsla,
+    mono_font: SharedString,
+    _cx: &mut Context<OutlookAppView>,
+) -> AnyElement {
+    let modal = &view.import_modal;
+    let summary = &modal.masked_summary;
+    let count_label = format!(
+        "{} lines pasted ({}) · Secrets masked",
+        summary.non_empty_lines,
+        format_byte_size(summary.total_bytes),
+    );
+    let remaining = summary
+        .non_empty_lines
+        .saturating_sub(summary.masked_samples.len());
+
+    let mut samples_col = div().v_flex().gap_0p5().min_w_0().overflow_hidden();
+    for sample in &summary.masked_samples {
+        samples_col = samples_col.child(
+            div()
+                .font_family(mono_font.clone())
+                .text_xs()
+                .line_height(px(18.))
+                .truncate()
+                .child(sample.clone()),
+        );
+    }
+    if remaining > 0 {
+        samples_col = samples_col.child(
+            div()
+                .text_xs()
+                .line_height(px(16.))
+                .text_color(muted)
+                .truncate()
+                .child(format!(
+                    "...and {remaining} more lines (review full list in Parse Preview below or click Show / Edit Raw)"
+                )),
+        );
+    }
+
+    div()
+        .v_flex()
+        .flex_shrink_0()
+        .h(px(INPUT_AREA_HEIGHT_PX))
+        .w_full()
+        .rounded_md()
+        .border_1()
+        .border_color(border)
+        .bg(secondary)
+        .px_3()
+        .py_2()
+        .gap_1()
+        .overflow_hidden()
+        .child(
+            div()
+                .h_flex()
+                .flex_shrink_0()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_semibold()
+                        .truncate()
+                        .child(count_label),
+                )
+                .child(Tag::info().rounded_full().child("Masked")),
+        )
+        .child(samples_col)
+        .into_any_element()
+}
+
+fn render_raw_editor_box(
+    view: &OutlookAppView,
+    mono_font: SharedString,
+    cx: &mut Context<OutlookAppView>,
+) -> AnyElement {
+    let weak_view = cx.weak_entity();
+    let is_importing = view.import_modal.is_importing();
+    div()
+        .flex_shrink_0()
+        .h(px(INPUT_AREA_HEIGHT_PX))
+        .w_full()
+        .overflow_hidden()
+        .child(
+            Textarea::new(&view.import_input)
+                .h(px(INPUT_AREA_HEIGHT_PX))
+                .readonly(is_importing)
+                .font_family(mono_font)
+                .text_xs()
+                .on_paste(move |clipboard, window, cx| {
+                    weak_view
+                        .update(cx, |this, cx| {
+                            this.handle_import_textarea_paste(clipboard, window, cx)
+                        })
+                        .unwrap_or(false)
+                }),
+        )
+        .into_any_element()
+}
+
+fn render_filter_button(
+    id: &'static str,
+    label: String,
+    selected: bool,
+    target: PreviewFilter,
+    cx: &mut Context<OutlookAppView>,
+) -> AnyElement {
+    let btn = Button::new(id).xsmall().label(label);
+    let btn = if selected {
+        btn.primary()
+    } else {
+        btn.outline()
+    };
+    btn.on_click(cx.listener(move |this, _, _, cx| {
+        this.import_modal.preview_filter = target;
+        this.import_modal
+            .preview_scroll
+            .scroll_to_item(0, ScrollStrategy::Top);
+        cx.notify();
+    }))
+    .into_any_element()
+}
+
+fn render_preview_row(row: PreviewRow<'_>, border: Hsla, muted: Hsla) -> AnyElement {
+    match row {
+        PreviewRow::Valid(acct) => {
+            let status_badge = if acct.refresh_token.is_some() {
+                Tag::success().rounded_full().child("Ready (with token)")
+            } else {
+                Tag::info().rounded_full().child("Needs login")
+            };
+            div()
+                .h_flex()
+                .h(px(PREVIEW_ROW_HEIGHT_PX))
+                .w_full()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .border_b_1()
+                .border_color(border)
+                .text_xs()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .w(px(44.))
+                        .flex_shrink_0()
+                        .text_color(muted)
+                        .truncate()
+                        .child(acct.line.to_string()),
+                )
+                .child(
+                    div()
+                        .w(px(222.))
+                        .flex_shrink_0()
+                        .truncate()
+                        .child(acct.email.clone()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_color(muted)
+                        .truncate()
+                        .child(acct.format.label()),
+                )
+                .child(
+                    div()
+                        .w(px(136.))
+                        .flex_shrink_0()
+                        .flex()
+                        .justify_end()
+                        .child(status_badge),
+                )
+                .into_any_element()
+        }
+        PreviewRow::Rejected(err) => div()
+            .h_flex()
+            .h(px(PREVIEW_ROW_HEIGHT_PX))
+            .w_full()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .border_b_1()
+            .border_color(border)
+            .text_xs()
+            .overflow_hidden()
+            .child(
+                div()
+                    .w(px(44.))
+                    .flex_shrink_0()
+                    .text_color(muted)
+                    .truncate()
+                    .child(err.line.to_string()),
+            )
+            .child(
+                div()
+                    .w(px(222.))
+                    .flex_shrink_0()
+                    .text_color(muted)
+                    .truncate()
+                    .child("(line redacted)"),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(err.reason.clone()),
+            )
+            .child(
+                div()
+                    .w(px(136.))
+                    .flex_shrink_0()
+                    .flex()
+                    .justify_end()
+                    .child(Tag::danger().rounded_full().child("Rejected")),
+            )
+            .into_any_element(),
+    }
 }

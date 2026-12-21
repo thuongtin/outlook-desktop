@@ -7,6 +7,7 @@ mod bridge;
 mod bridge_login;
 #[cfg(test)]
 mod icon_tests;
+mod import_state;
 mod keybindings;
 mod notifications;
 mod palette;

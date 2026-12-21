@@ -354,8 +354,7 @@ impl OutlookAppView {
             }
             PaletteCommand::ActionImportList => {
                 self.close_command_palette(window, cx);
-                self.show_import_modal = true;
-                self.recompute_import_preview(cx);
+                self.open_import_modal(window, cx);
             }
             PaletteCommand::ActionAddSignIn => {
                 self.close_command_palette(window, cx);
@@ -656,9 +655,8 @@ impl OutlookAppView {
         } else if self.search_autocomplete.open {
             self.search_autocomplete.close();
             cx.notify();
-        } else if self.show_import_modal {
-            self.show_import_modal = false;
-            cx.notify();
+        } else if self.import_modal.open {
+            self.close_import_modal(window, cx);
         } else if self.mailbox_picker_open {
             self.mailbox_picker_open = false;
             cx.notify();

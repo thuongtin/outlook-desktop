@@ -77,10 +77,8 @@ pub fn render_accounts_view(
                                 .outline()
                                 .small()
                                 .label("Import List...")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.show_import_modal = true;
-                                    this.recompute_import_preview(cx);
-                                    cx.notify();
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_import_modal(window, cx);
                                 })),
                         )
                         .child(

@@ -75,6 +75,15 @@ pub struct ImportParseOptions {
     pub keep_passwords: bool,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImportMaskedSummary {
+    pub total_lines: usize,
+    pub non_empty_lines: usize,
+    pub total_bytes: usize,
+    pub contains_secrets: bool,
+    pub masked_samples: Vec<String>,
+}
+
 fn looks_like_refresh_token(s: &str) -> bool {
     s.starts_with("M.C")
 }
@@ -106,14 +115,161 @@ fn maybe_password(raw: &str, keep: bool) -> Option<SecretString> {
     }
 }
 
+fn split_import_fields(line: &str) -> ([&str; 6], usize) {
+    let mut parts = [""; 6];
+    let mut count = 0usize;
+    if line.contains('|') {
+        for part in line.split('|') {
+            if count < parts.len() {
+                parts[count] = part;
+                count += 1;
+            } else {
+                // Record overflow without allocating a Vec per line.
+                count = parts.len() + 1;
+                break;
+            }
+        }
+    } else if let Some((left, right)) = line.split_once(':') {
+        parts[0] = left;
+        parts[1] = right;
+        count = 2;
+    } else {
+        parts[0] = line;
+        count = 1;
+    }
+    (parts, count)
+}
+
+fn mask_token_field(token: &str) -> String {
+    format!("[token hidden, {} chars]", token.len())
+}
+
+fn format_uuid_short(id: &str) -> String {
+    let trimmed = id.trim();
+    if trimmed.len() >= 12 {
+        format!("{}...{}", &trimmed[..8], &trimmed[trimmed.len() - 4..])
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Produces a redacted single-line preview for screen-safe display.
+/// Shows valid emails clearly while hiding passwords, refresh tokens, and malformed lines.
+pub fn mask_import_line(raw_line: &str) -> String {
+    let line = raw_line.trim_end_matches('\r').trim();
+    if line.is_empty() {
+        return String::new();
+    }
+    if line.starts_with('#') {
+        return "(comment line)".to_owned();
+    }
+    if line.len() > MAX_LINE_CHARS {
+        return format!("(line redacted, {} chars)", line.len());
+    }
+
+    let (parts, count) = split_import_fields(line);
+    let email = parts[0].trim().to_ascii_lowercase();
+    if email.len() > MAX_EMAIL_CHARS || !EMAIL_RE.is_match(&email) {
+        return "(invalid line redacted)".to_owned();
+    }
+
+    match count {
+        1 => email,
+        2 => {
+            let second = parts[1].trim();
+            if looks_like_refresh_token(second) {
+                format!("{email} | {}", mask_token_field(second))
+            } else {
+                format!("{email} | ********")
+            }
+        }
+        3 => {
+            let second = parts[1].trim();
+            let third = parts[2].trim();
+            if looks_like_refresh_token(second) {
+                let third_lower = third.to_ascii_lowercase();
+                let cid = if UUID_RE.is_match(&third_lower) {
+                    format_uuid_short(&third_lower)
+                } else {
+                    "[client_id]".to_owned()
+                };
+                format!("{email} | {} | {cid}", mask_token_field(second))
+            } else if looks_like_refresh_token(third) {
+                format!("{email} | ******** | {}", mask_token_field(third))
+            } else {
+                format!("{email} | ******** | [redacted]")
+            }
+        }
+        4 | 5 => {
+            let token = parts[2].trim();
+            let token_display = if looks_like_refresh_token(token) {
+                mask_token_field(token)
+            } else {
+                "[invalid token]".to_owned()
+            };
+            let cid_lower = parts[3].trim().to_ascii_lowercase();
+            let cid_display = if UUID_RE.is_match(&cid_lower) {
+                format_uuid_short(&cid_lower)
+            } else {
+                "[client_id]".to_owned()
+            };
+            if count == 5 {
+                let alias = parts[4].trim();
+                let alias_display =
+                    if !alias.is_empty() && alias.len() <= 32 && !looks_like_refresh_token(alias) {
+                        alias
+                    } else {
+                        "[alias]"
+                    };
+                format!("{email} | ******** | {token_display} | {cid_display} | {alias_display}")
+            } else {
+                format!("{email} | ******** | {token_display} | {cid_display}")
+            }
+        }
+        _ => format!("{email} | [redacted fields]"),
+    }
+}
+
+/// Summarizes raw import text without exposing any secrets, collecting up to `max_samples`
+/// redacted lines for compact UI display.
+pub fn summarize_import_input(raw: &str, max_samples: usize) -> ImportMaskedSummary {
+    let stripped = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let mut summary = ImportMaskedSummary {
+        total_bytes: raw.len(),
+        masked_samples: Vec::with_capacity(max_samples.min(16)),
+        ..Default::default()
+    };
+
+    for raw_line in stripped.lines() {
+        summary.total_lines += 1;
+        let line = raw_line.trim_end_matches('\r').trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        summary.non_empty_lines += 1;
+        if !summary.contains_secrets
+            && (line.contains('|') || line.contains(':') || line.contains("M.C"))
+        {
+            summary.contains_secrets = true;
+        }
+        if summary.masked_samples.len() < max_samples {
+            summary.masked_samples.push(mask_import_line(line));
+        }
+    }
+
+    summary
+}
+
 /// Parses bulk Outlook account text supporting both with-token (`outlook.txt` and variants)
 /// and without-token (`email`, `email|password`, `email:password`) lines.
 pub fn parse_import_text(text: &str, options: ImportParseOptions) -> ImportParseResult {
-    let mut accounts = Vec::new();
-    let mut errors = Vec::new();
-    let mut seen = HashSet::new();
-
     let stripped = text.strip_prefix('\u{feff}').unwrap_or(text);
+    // Estimate line count to avoid repeated Vec/HashSet reallocations on 1k-5k line pastes.
+    let estimated_lines = stripped.as_bytes().iter().filter(|&&b| b == b'\n').count() + 1;
+    let initial_cap = estimated_lines.min(16_384);
+    let mut accounts = Vec::with_capacity(initial_cap);
+    let mut errors = Vec::new();
+    let mut seen = HashSet::with_capacity(initial_cap);
 
     for (idx, raw_line) in stripped.lines().enumerate() {
         let line_no = idx + 1;
@@ -160,20 +316,14 @@ fn parse_single_line(
     options: ImportParseOptions,
 ) -> Result<ParsedImportAccount, &'static str> {
     // Primary separator is '|'. If absent, allow ':' for simple `email:password` lines.
-    let parts: Vec<&str> = if line.contains('|') {
-        line.split('|').collect()
-    } else if let Some((left, right)) = line.split_once(':') {
-        vec![left, right]
-    } else {
-        vec![line]
-    };
+    let (parts, part_count) = split_import_fields(line);
 
     let email = parts[0].trim().to_ascii_lowercase();
     if email.len() > MAX_EMAIL_CHARS || !EMAIL_RE.is_match(&email) {
         return Err("invalid email");
     }
 
-    match parts.len() {
+    match part_count {
         1 => Ok(ParsedImportAccount {
             line: line_no,
             email,
@@ -251,7 +401,7 @@ fn parse_single_line(
                 refresh_token: Some(SecretString::new(token)),
                 password: maybe_password(password, options.keep_passwords),
                 client_id,
-                format: if parts.len() == 5 {
+                format: if part_count == 5 {
                     ImportLineFormat::WorkerFiveField
                 } else {
                     ImportLineFormat::TokenFourField
@@ -414,6 +564,79 @@ mod tests {
         );
     }
 
+    #[test]
+    fn mask_import_line_preserves_email_and_hides_secrets() {
+        let secret_pass = "VerySecretPass#9988";
+        let secret_tok = format!("M.C501_BAY_{}", "aBcDeFg0123456789".repeat(35));
+        let line =
+            format!("Alice@Outlook.com|{secret_pass}|{secret_tok}|{THUNDERBIRD_CLIENT_ID}|r1");
+        let masked = mask_import_line(&line);
+        assert!(masked.contains("alice@outlook.com"));
+        assert!(!masked.contains(secret_pass));
+        assert!(!masked.contains("aBcDeFg0123456789"));
+        assert!(masked.contains("********"));
+        assert!(masked.contains("token hidden"));
+
+        let bad_line = format!("not-an-email|{secret_pass}|{secret_tok}");
+        let bad_masked = mask_import_line(&bad_line);
+        assert_eq!(bad_masked, "(invalid line redacted)");
+        assert!(!bad_masked.contains(secret_pass));
+        assert!(!bad_masked.contains("M.C501"));
+    }
+
+    #[test]
+    fn summarize_import_input_counts_and_samples_without_leaking() {
+        let tok = format!("M.C501_BAY_{}", "Z9x8y7W6v5".repeat(60));
+        let raw = format!(
+            "# header\n\n\
+             user1@outlook.test|PassOne123!|{tok}|{THUNDERBIRD_CLIENT_ID}|a1\n\
+             user2@outlook.test|PassTwo456!|{tok}|{THUNDERBIRD_CLIENT_ID}|a2\n\
+             user3@outlook.test\n"
+        );
+        let summary = summarize_import_input(&raw, 2);
+        assert_eq!(summary.total_lines, 5);
+        assert_eq!(summary.non_empty_lines, 3);
+        assert_eq!(summary.total_bytes, raw.len());
+        assert!(summary.contains_secrets);
+        assert_eq!(summary.masked_samples.len(), 2);
+        for sample in &summary.masked_samples {
+            assert!(!sample.contains("PassOne123!"));
+            assert!(!sample.contains("PassTwo456!"));
+            assert!(!sample.contains("Z9x8y7W6v5"));
+        }
+    }
+
+    #[test]
+    fn parses_5000_long_token_lines_within_budget() {
+        let mut raw = String::with_capacity(5_004 * 720);
+        for i in 0..5_000usize {
+            let token_body_len = 400 + (i % 600);
+            let mut token = String::with_capacity(16 + token_body_len);
+            token.push_str("M.C501_BAY_FAKE_");
+            for j in 0..token_body_len {
+                let ch = b"abcdefghijklmnopqrstuvwxyz0123456789_-"[(i + j) % 38] as char;
+                token.push(ch);
+            }
+            raw.push_str(&format!(
+                "perf.user{i:04}@outlook.test|FakePass!{i:04}|{token}|{THUNDERBIRD_CLIENT_ID}|al{i}\n"
+            ));
+        }
+        raw.push_str("bad-email|pw|M.Cshort|9e5f94bc-e8a4-4e73-b8be-63364c29d753|b1\n");
+        raw.push_str("perf.user0000@outlook.test|pw|M.C501_BAY_FAKE_0123456789abcdefghijklmnopqrstuvwxyz|9e5f94bc-e8a4-4e73-b8be-63364c29d753|dup\n");
+
+        let start = std::time::Instant::now();
+        let res = parse_import_text(&raw, ImportParseOptions::default());
+        let elapsed = start.elapsed();
+
+        assert_eq!(res.accounts.len(), 5_000);
+        assert_eq!(res.errors.len(), 2);
+        // Generous ceiling covering debug builds on shared CI while catching regressions.
+        assert!(
+            elapsed < std::time::Duration::from_millis(1_500),
+            "parse_import_text(5,000 long lines) took {elapsed:?}"
+        );
+    }
+
     proptest! {
         #[test]
         fn parser_never_panics_and_never_leaks_secret_tokens_in_errors(
@@ -427,6 +650,74 @@ mod tests {
             });
             for err in &res.errors {
                 prop_assert!(!err.reason.contains("M.C"));
+            }
+            let summary = summarize_import_input(&raw, 4);
+            for sample in &summary.masked_samples {
+                prop_assert!(!sample.contains("M.C"));
+            }
+        }
+
+        #[test]
+        fn structured_batch_preserves_exact_data_counts_and_redaction(
+            valid_count in 1usize..40,
+            bad_count in 0usize..10,
+            token_extra_len in 380usize..950,
+            keep_passwords in any::<bool>(),
+        ) {
+            let mut raw = String::new();
+            let mut expected_tokens = Vec::with_capacity(valid_count);
+            let mut expected_passwords = Vec::with_capacity(valid_count);
+
+            for i in 0..valid_count {
+                let email = format!("prop.user{i}@example.test");
+                let password = format!("PropSecretPwd_{i}_XYZ");
+                let token = format!(
+                    "M.C501_PROP_{i:04}_{}",
+                    "Q7r8S9t0".repeat(token_extra_len / 8 + 1)
+                );
+                raw.push_str(&format!(
+                    "{email}|{password}|{token}|{THUNDERBIRD_CLIENT_ID}|a{i}\n"
+                ));
+                expected_tokens.push(token);
+                expected_passwords.push(password);
+            }
+            for b in 0..bad_count {
+                raw.push_str(&format!(
+                    "invalid-email-{b}|BadSecretPwd_{b}|M.Cshort|{THUNDERBIRD_CLIENT_ID}|bad{b}\n"
+                ));
+            }
+
+            let res = parse_import_text(
+                &raw,
+                ImportParseOptions {
+                    allow_custom_client_id: false,
+                    keep_passwords,
+                },
+            );
+            prop_assert_eq!(res.accounts.len(), valid_count);
+            prop_assert_eq!(res.errors.len(), bad_count);
+
+            for (idx, acct) in res.accounts.iter().enumerate() {
+                prop_assert_eq!(
+                    acct.refresh_token.as_ref().map(SecretString::expose),
+                    Some(expected_tokens[idx].as_str())
+                );
+                if keep_passwords {
+                    prop_assert_eq!(
+                        acct.password.as_ref().map(SecretString::expose),
+                        Some(expected_passwords[idx].as_str())
+                    );
+                } else {
+                    prop_assert!(acct.password.is_none());
+                }
+            }
+
+            let summary = summarize_import_input(&raw, 5);
+            prop_assert_eq!(summary.non_empty_lines, valid_count + bad_count);
+            for sample in &summary.masked_samples {
+                prop_assert!(!sample.contains("PropSecretPwd_"));
+                prop_assert!(!sample.contains("BadSecretPwd_"));
+                prop_assert!(!sample.contains("Q7r8S9t0"));
             }
         }
     }

@@ -8,8 +8,9 @@ pub mod state_machine;
 
 pub use fuzzy::{FuzzyMatch, fuzzy_match};
 pub use import::{
-    ImportLineFormat, ImportParseError, ImportParseResult, ParsedImportAccount,
-    apply_token_overrides, parse_import_text,
+    ImportLineFormat, ImportMaskedSummary, ImportParseError, ImportParseResult,
+    ParsedImportAccount, apply_token_overrides, mask_import_line, parse_import_text,
+    summarize_import_input,
 };
 pub use model::{
     Account, AccountStatus, AppSettings, AttachmentMeta, CheckSummary, EmailAddress, Folder,
