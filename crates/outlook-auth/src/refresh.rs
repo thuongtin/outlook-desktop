@@ -171,6 +171,7 @@ impl TokenManager {
                         access_expires_at: expires_at,
                         scope: &bundle.scope,
                         detected_protocol: persist_proto,
+                        client_id: None,
                         now_ms,
                     },
                     &initial_refresh_enc,
@@ -524,5 +525,64 @@ mod tests {
         let acct = store.get_account(id).unwrap().unwrap();
         assert_eq!(acct.status, AccountStatus::NotLoggedIn);
         assert!(!acct.has_refresh_token);
+    }
+
+    #[tokio::test]
+    async fn refresh_with_mixed_scope_keeps_graph_and_imap_only_import_switches() {
+        let mixed = "https://graph.microsoft.com/Mail.ReadWrite \
+            https://outlook.office.com/IMAP.AccessAsUser.All";
+        let imap_only = "https://outlook.office.com/IMAP.AccessAsUser.All offline_access";
+        for (configured, scope, expected) in [
+            (ProtocolKind::Auto, mixed, ProtocolKind::Graph),
+            (ProtocolKind::Graph, mixed, ProtocolKind::Graph),
+            (ProtocolKind::Graph, imap_only, ProtocolKind::Graph),
+            (ProtocolKind::Auto, imap_only, ProtocolKind::Imap),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/token"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "access_token": "opaque_access_token",
+                    "expires_in": 3600,
+                    "scope": scope
+                })))
+                .mount(&server)
+                .await;
+            let (store, id) = test_store_with_account();
+            if configured != ProtocolKind::Auto {
+                store
+                    .save_rotated_tokens(&outlook_store::RotateTokensInput {
+                        account_id: id,
+                        email: "alice@outlook.com",
+                        refresh_token: &SecretString::new("signed-in-refresh"),
+                        access_token: &SecretString::new("signed-in-access"),
+                        access_expires_at: 2_000,
+                        scope,
+                        detected_protocol: Some(configured),
+                        client_id: None,
+                        now_ms: 1_500,
+                    })
+                    .unwrap();
+            }
+            let manager = TokenManager::new(
+                store.clone(),
+                OAuthEndpoints {
+                    token_url: format!("{}/token", server.uri()),
+                    ..OAuthEndpoints::default()
+                },
+            )
+            .unwrap();
+
+            // Forced refresh, then the cached path.
+            for force in [true, false] {
+                let token = manager
+                    .get_valid_access_token(id, 5_000, force)
+                    .await
+                    .unwrap();
+                assert_eq!(token.protocol, expected, "{configured:?} {scope}");
+            }
+            let stored = store.get_account(id).unwrap().unwrap().protocol;
+            assert_eq!(stored, expected, "{configured:?} {scope}");
+        }
     }
 }

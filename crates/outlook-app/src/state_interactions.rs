@@ -10,8 +10,10 @@ use crate::autocomplete::{
     AutocompleteEnterOutcome, AutocompleteInput, MAX_AUTOCOMPLETE_CONTACTS,
     MAX_AUTOCOMPLETE_FOLDERS, MAX_AUTOCOMPLETE_RECENTS, needed_contact_lookup,
 };
+use crate::feedback::Copied;
 use crate::palette::{PaletteBuildInput, PaletteCommand, PaletteMode};
 use crate::state::{NavTab, OutlookAppView};
+use crate::views::selectable_text::full_copy_text;
 
 const SEARCH_DEBOUNCE_MS: u64 = 160;
 const AUTOCOMPLETE_DEBOUNCE_MS: u64 = 80;
@@ -615,7 +617,7 @@ impl OutlookAppView {
                     .update(cx, |inp, cx| inp.focus(window, cx));
                 cx.notify();
             }
-            NavTab::Settings => {
+            NavTab::Settings | NavTab::Rules => {
                 self.active_tab = NavTab::Search;
                 self.search_autocomplete.open = true;
                 self.refresh_search_autocomplete(cx);
@@ -648,6 +650,35 @@ impl OutlookAppView {
         }
     }
 
+    /// Cmd/Ctrl+Shift+C and the "Copy all" button: copy the whole open message
+    /// in the current view mode. Does nothing while the content is not loaded.
+    pub fn copy_all_message(&mut self, cx: &mut Context<Self>) {
+        if self.active_tab != NavTab::Mailbox || self.palette.open || self.import_modal.open {
+            return;
+        }
+        let Some(text) = self
+            .selected_detail
+            .as_ref()
+            .filter(|d| Some(d.summary.id) == self.selected_message_id)
+            .and_then(|d| full_copy_text(d, self.body_view_mode))
+        else {
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        if let Some(id) = self.selected_message_id {
+            self.flash_copied(Copied::Message(id), cx);
+        }
+    }
+
+    /// The button may be scrolled out of view, so the shortcut also toasts.
+    pub fn copy_all_from_shortcut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let before = self.copy_feedback.generation();
+        self.copy_all_message(cx);
+        if self.copy_feedback.generation() != before {
+            window.push_notification(Notification::success("Message copied to clipboard"), cx);
+        }
+    }
+
     /// `Esc`: close top-most open popup/overlay cleanly.
     pub fn dismiss_top_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.palette.open {
@@ -663,6 +694,8 @@ impl OutlookAppView {
         } else if self.show_quick_add {
             self.show_quick_add = false;
             cx.notify();
+        } else {
+            self.close_compose(window, cx);
         }
     }
 

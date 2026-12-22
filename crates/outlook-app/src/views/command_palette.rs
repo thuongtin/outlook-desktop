@@ -1,7 +1,6 @@
 use gpui_kit::component::input::Input;
 use gpui_kit::component::*;
 use gpui_kit::*;
-use outlook_core::AccountStatus;
 
 use crate::keybindings::{
     CTX_PALETTE, PaletteAcceptSuggestion, PaletteClose, PaletteConfirm, PaletteSelectDown,
@@ -9,6 +8,7 @@ use crate::keybindings::{
 };
 use crate::palette::{PaletteMode, PaletteSection};
 use crate::state::OutlookAppView;
+use crate::ui;
 use crate::views::search_autocomplete::{AutocompleteHost, render_autocomplete_panel};
 
 pub fn render_command_palette(
@@ -16,15 +16,12 @@ pub fn render_command_palette(
     _window: &mut Window,
     cx: &mut Context<OutlookAppView>,
 ) -> AnyElement {
+    let p = ui::palette(cx);
     let theme = cx.theme();
-    let bg = theme.background;
     let border = theme.border;
     let muted = theme.muted_foreground;
-    let secondary = theme.secondary;
-    let accent_blue = rgb(0x0A66C2);
-    let selected_bg: Hsla = hsla(211.0 / 360.0, 0.90, 0.45, 0.12);
-    let selected_border: Hsla = hsla(211.0 / 360.0, 0.80, 0.65, 0.55);
-    let hover_bg: Hsla = hsla(0.0, 0.0, 0.5, 0.06);
+    let accent = ui::color(p.accent_text);
+    let chrome = ui::color(p.chrome);
 
     let raw_query = view.palette_input.read(cx).value().to_string();
     let in_mail_mode = view.palette.is_mail_search_active(&raw_query);
@@ -79,7 +76,7 @@ pub fn render_command_palette(
                 }
 
                 let is_selected = selected_idx == Some(idx);
-                let mut row = div()
+                let row = div()
                     .id(SharedString::from(format!("pal-item-{idx}")))
                     .h_flex()
                     .items_center()
@@ -87,9 +84,6 @@ pub fn render_command_palette(
                     .px_2p5()
                     .py_2()
                     .gap_2p5()
-                    .rounded_lg()
-                    .border_1()
-                    .cursor_pointer()
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, window, cx| {
@@ -97,76 +91,27 @@ pub fn render_command_palette(
                             this.execute_palette_item_at(idx, window, cx);
                         }),
                     );
-
-                if is_selected {
-                    row = row.bg(selected_bg).border_color(selected_border);
-                } else {
-                    row = row
-                        .border_color(transparent_black())
-                        .hover(move |s| s.bg(hover_bg));
-                }
+                let mut row = ui::list_row(row, is_selected, cx);
 
                 let leading: AnyElement = if let Some(status) = item.status_dot {
-                    div()
-                        .size(px(8.))
-                        .rounded_full()
-                        .flex_shrink_0()
-                        .bg(palette_status_dot(status))
-                        .into_any_element()
+                    ui::status_dot(status, cx).into_any_element()
                 } else {
                     Icon::empty()
                         .path(item.icon)
                         .size_4()
-                        .text_color(if is_selected {
-                            accent_blue.into()
-                        } else {
-                            muted
-                        })
+                        .text_color(if is_selected { accent } else { muted })
                         .into_any_element()
                 };
 
                 let mut trailing = div().h_flex().flex_shrink_0().items_center().gap_1p5();
                 if let Some(badge) = &item.badge {
-                    trailing = trailing.child(
-                        div()
-                            .px_1p5()
-                            .py_0p5()
-                            .rounded_md()
-                            .bg(secondary)
-                            .text_xs()
-                            .text_color(muted)
-                            .child(badge.clone()),
-                    );
+                    trailing = trailing.child(ui::badge(badge.clone(), ui::palette(cx).idle));
                 }
                 if let Some(sc) = &item.shortcut {
-                    trailing = trailing.child(
-                        div()
-                            .px_1p5()
-                            .py_0p5()
-                            .rounded_md()
-                            .bg(bg)
-                            .border_1()
-                            .border_color(border)
-                            .text_xs()
-                            .font_semibold()
-                            .text_color(muted)
-                            .child(sc.clone()),
-                    );
+                    trailing = trailing.child(ui::keycap(sc.clone(), cx));
                 }
                 if is_selected {
-                    trailing = trailing.child(
-                        div()
-                            .px_1p5()
-                            .py_0p5()
-                            .rounded_md()
-                            .bg(bg)
-                            .border_1()
-                            .border_color(selected_border)
-                            .text_xs()
-                            .font_semibold()
-                            .text_color(accent_blue)
-                            .child("↵"),
-                    );
+                    trailing = trailing.child(ui::keycap("↵", cx));
                 }
 
                 row = row
@@ -220,7 +165,7 @@ pub fn render_command_palette(
                     .justify_between()
                     .px_3()
                     .py_2()
-                    .bg(secondary)
+                    .bg(chrome)
                     .border_t_1()
                     .border_color(border)
                     .text_xs()
@@ -232,13 +177,11 @@ pub fn render_command_palette(
     };
 
     let mode_pill = |id: &'static str, label: &'static str, active: bool, target: PaletteMode| {
-        let mut pill = div()
+        let pill = div()
             .id(id)
             .px_2p5()
             .py_1()
-            .rounded_md()
             .text_xs()
-            .cursor_pointer()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, window, cx| {
@@ -247,18 +190,39 @@ pub fn render_command_palette(
                 }),
             )
             .child(label);
+        let pill = ui::list_row(pill, active, cx);
         if active {
-            pill = pill
-                .bg(bg)
-                .border_1()
-                .border_color(border)
-                .font_semibold()
-                .text_color(accent_blue);
+            pill.font_semibold().text_color(accent)
         } else {
-            pill = pill.text_color(muted).hover(move |s| s.bg(hover_bg));
+            pill.text_color(muted)
         }
-        pill
     };
+    let mode_track = ui::segment_track(cx)
+        .flex_shrink_0()
+        .child(mode_pill(
+            "pal-mode-all",
+            "All",
+            !in_mail_mode,
+            PaletteMode::All,
+        ))
+        .child(mode_pill(
+            "pal-mode-mail",
+            "Search Mail",
+            in_mail_mode,
+            PaletteMode::SearchMail,
+        ));
+    let esc = div()
+        .id("pal-esc-btn")
+        .cursor_pointer()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, window, cx| {
+                cx.stop_propagation();
+                this.close_command_palette(window, cx);
+            }),
+        )
+        .child(ui::keycap("ESC", cx));
+    let dialog = ui::floating(cx);
 
     div()
         .id("command-palette-backdrop")
@@ -282,7 +246,9 @@ pub fn render_command_palette(
         }))
         .absolute()
         .inset_0()
-        .bg(hsla(0.0, 0.0, 0.05, 0.40))
+        // Nothing behind the overlay gets clicks, hover or scrolling.
+        .occlude()
+        .bg(ui::scrim())
         .flex()
         .items_start()
         .justify_center()
@@ -295,17 +261,10 @@ pub fn render_command_palette(
             }),
         )
         .child(
-            div()
+            dialog
                 .id("command-palette-dialog")
-                .v_flex()
                 .w(px(660.))
                 .max_h_full()
-                .rounded_xl()
-                .bg(bg)
-                .border_1()
-                .border_color(border)
-                .shadow_lg()
-                .overflow_hidden()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(
                     div()
@@ -320,66 +279,17 @@ pub fn render_command_palette(
                             Icon::empty()
                                 .path("icons/search.svg")
                                 .size_4()
-                                .text_color(accent_blue),
-                        )
-                        .child(div().flex_1().child(Input::new(&view.palette_input)))
-                        .child(
-                            div()
-                                .h_flex()
-                                .flex_shrink_0()
-                                .p_0p5()
-                                .rounded_lg()
-                                .bg(secondary)
-                                .gap_0p5()
-                                .child(mode_pill(
-                                    "pal-mode-all",
-                                    "All",
-                                    !in_mail_mode,
-                                    PaletteMode::All,
-                                ))
-                                .child(mode_pill(
-                                    "pal-mode-mail",
-                                    "Search Mail",
-                                    in_mail_mode,
-                                    PaletteMode::SearchMail,
-                                )),
+                                .text_color(accent),
                         )
                         .child(
                             div()
-                                .id("pal-esc-btn")
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded_md()
-                                .bg(secondary)
-                                .border_1()
-                                .border_color(border)
-                                .text_xs()
-                                .font_semibold()
-                                .text_color(muted)
-                                .cursor_pointer()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, window, cx| {
-                                        cx.stop_propagation();
-                                        this.close_command_palette(window, cx);
-                                    }),
-                                )
-                                .child("ESC"),
-                        ),
+                                .flex_1()
+                                .child(Input::new(&view.palette_input).bg(ui::field_fill(cx))),
+                        )
+                        .child(mode_track)
+                        .child(esc),
                 )
                 .child(body),
         )
         .into_any_element()
-}
-
-fn palette_status_dot(status: AccountStatus) -> Rgba {
-    match status {
-        AccountStatus::Ok => rgb(0x16A34A),
-        AccountStatus::NotLoggedIn => rgb(0x6B7280),
-        AccountStatus::LoggingIn => rgb(0x2563EB),
-        AccountStatus::TokenExpired => rgb(0xD97706),
-        AccountStatus::LockedNeedsVerification => rgb(0xDC2626),
-        AccountStatus::RateLimited => rgb(0x7C3AED),
-        AccountStatus::Error => rgb(0xEF4444),
-    }
 }

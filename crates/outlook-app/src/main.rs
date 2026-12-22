@@ -5,24 +5,38 @@ extern crate gpui_kit as gpui;
 mod autocomplete;
 mod bridge;
 mod bridge_login;
+mod bridge_send;
+mod compose_state;
+mod demo_bodies;
+mod demo_replies;
+mod feedback;
+mod file_dialog;
 #[cfg(test)]
 mod icon_tests;
 mod import_state;
 mod keybindings;
 mod notifications;
 mod palette;
+mod rule_tree;
+mod rules_state;
 mod state;
 mod state_interactions;
+mod ui;
 mod views;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::*;
 use outlook_auth::{OAuthEndpoints, TokenManager};
 use outlook_core::import::{ImportParseOptions, parse_import_text};
-use outlook_core::{AccountStateSnapshot, AccountStatus, EmailAddress, THUNDERBIRD_CLIENT_ID};
-use outlook_scheduler::{AccountSyncEngine, MailScheduler, SyncBackends};
+use outlook_core::{
+    AccountStateSnapshot, AccountStatus, EmailAddress, InstanceLock, McpAccessLevel,
+    THUNDERBIRD_CLIENT_ID,
+};
+use outlook_mail::{GraphSender, SmtpSender};
+use outlook_scheduler::{AccountSyncEngine, MailScheduler, MailSenders, SendService, SyncBackends};
 use outlook_store::{
     InMemoryKeyProvider, KeychainKeyProvider, NewStoredMessage, Store, UpsertFolderInput,
     VaultCrypto,
@@ -30,6 +44,7 @@ use outlook_store::{
 use tokio::sync::watch;
 
 use crate::bridge::BackendHandle;
+use crate::bridge_send::{HeaderSource, ReplyController};
 use crate::state::{LaunchOptions, NavTab, OutlookAppView};
 
 fn default_db_path() -> PathBuf {
@@ -69,6 +84,24 @@ fn parse_launch_options() -> LaunchOptions {
             "--demo-seed" => {
                 opts.demo_seed = true;
             }
+            "--window-size" => {
+                opts.window_size = args.next().and_then(|v| {
+                    let (w, h) = v.split_once('x')?;
+                    Some((w.parse().ok()?, h.parse().ok()?))
+                });
+            }
+            "--scroll-y" => {
+                opts.scroll_y = args.next().and_then(|v| v.parse().ok());
+            }
+            "--theme" => {
+                opts.theme = args.next();
+            }
+            "--demo-telegram" => {
+                opts.demo_telegram = args.next();
+            }
+            "--demo-rules" => {
+                opts.demo_rules = args.next();
+            }
             "--allow-test-notification" => {
                 opts.allow_test_notification = true;
             }
@@ -100,6 +133,7 @@ fn parse_launch_options() -> LaunchOptions {
                     opts.initial_tab = match tab.as_str() {
                         "mailbox" => NavTab::Mailbox,
                         "search" => NavTab::Search,
+                        "rules" => NavTab::Rules,
                         "settings" => NavTab::Settings,
                         _ => NavTab::Accounts,
                     };
@@ -109,6 +143,17 @@ fn parse_launch_options() -> LaunchOptions {
         }
     }
     opts
+}
+
+/// `--appearance light|dark` pins the theme for screenshots and QA; without
+/// it the app follows the system appearance.
+fn appearance_override(args: impl Iterator<Item = String>) -> Option<ThemeMode> {
+    let value = args.skip_while(|arg| arg != "--appearance").nth(1)?;
+    match value.as_str() {
+        "light" => Some(ThemeMode::Light),
+        "dark" => Some(ThemeMode::Dark),
+        _ => None,
+    }
 }
 
 fn seed_demo_data(store: &Store) {
@@ -282,11 +327,33 @@ fn seed_demo_data(store: &Store) {
             },
             now,
         );
+        demo_bodies::seed(store, alex.id, fid);
         let _ = store.record_recent_search("from:noreply@github.com has:otp", now - 60_000);
         let _ = store.record_recent_search("is:unread has:attachment", now - 300_000);
         let _ = store.record_palette_recent(&format!("account:{}", alex.id), now - 30_000);
         let _ = store.record_palette_recent("screen:search", now - 90_000);
         let _ = store.mark_account_checked(alex.id, now - 12_000, true);
+    }
+}
+
+/// Takes the single-instance lock and marks sends interrupted by a previous run.
+fn claim_instance(db_path: &Path, store: &Store) -> Option<InstanceLock> {
+    match InstanceLock::try_acquire(db_path) {
+        Ok(Some(lock)) => {
+            if let Err(err) = store.recover_interrupted_sends(chrono::Utc::now().timestamp_millis())
+            {
+                tracing::warn!("could not recover interrupted sends: {err}");
+            }
+            Some(lock)
+        }
+        Ok(None) => {
+            tracing::warn!("another instance owns background tasks for this database");
+            None
+        }
+        Err(err) => {
+            tracing::warn!("could not take the instance lock: {err}");
+            None
+        }
     }
 }
 
@@ -315,16 +382,36 @@ fn main() -> anyhow::Result<()> {
         VaultCrypto::from_provider(&kc)?
     };
 
-    let store = if let Some(path) = opts.db_path.clone() {
-        Store::open(&path, crypto)?
-    } else if opts.use_test_vault {
-        Store::open_in_memory(crypto)?
-    } else {
-        Store::open(&default_db_path(), crypto)?
+    let db_path = opts
+        .db_path
+        .clone()
+        .or_else(|| (!opts.use_test_vault).then(default_db_path));
+    let store = match &db_path {
+        Some(path) => Store::open(path, crypto)?,
+        None => Store::open_in_memory(crypto)?,
     };
+    // Held until exit: only this instance may resume or send replies.
+    let offline = opts.demo_seed || opts.use_test_vault;
+    let lock_path = db_path.clone().unwrap_or_else(|| {
+        std::env::temp_dir().join(format!("outlook-demo-{}.db", std::process::id()))
+    });
+    let instance_lock = claim_instance(&lock_path, &store).map(Arc::new);
+
+    // Read before the lock moves into the reply controller.
+    let owns_lock = instance_lock.is_some();
 
     if opts.demo_seed {
         seed_demo_data(&store);
+        if let Some(state) = &opts.demo_telegram {
+            bridge::seed_demo_telegram(&store, state);
+        }
+        if let Some(state) = &opts.demo_rules {
+            bridge::seed_demo_rules(&store, state);
+        }
+        if opts.use_test_vault {
+            let now = outlook_scheduler::scheduler::now_epoch_ms();
+            demo_replies::seed_token(&store, "alex.chen@outlook.com", now);
+        }
     }
 
     let settings = store.load_settings().unwrap_or_default();
@@ -344,36 +431,87 @@ fn main() -> anyhow::Result<()> {
     ));
     let scheduler = MailScheduler::new(store.clone(), engine, settings.max_concurrent_threads);
 
-    let native_notifications = notifications::NativeNotifications::new(
-        opts.demo_seed || opts.use_test_vault,
-        opts.allow_test_notification,
-    );
-    let backend = BackendHandle::new(
+    let replies = if offline {
+        demo_replies::controller(store.clone(), instance_lock)?
+    } else {
+        let service = match instance_lock {
+            Some(lock) => {
+                let senders = MailSenders {
+                    graph: Arc::new(GraphSender::production().map_err(anyhow::Error::msg)?),
+                    imap: Arc::new(SmtpSender::production().map_err(anyhow::Error::msg)?),
+                };
+                Some(Arc::new(SendService::new(
+                    store.clone(),
+                    tokens.clone(),
+                    senders,
+                    lock,
+                )))
+            }
+            None => None,
+        };
+        let headers = HeaderSource::Server {
+            scheduler: Arc::new(scheduler.clone()),
+        };
+        ReplyController::new(store.clone(), service, headers)
+    };
+
+    let native_notifications =
+        notifications::NativeNotifications::new(offline, opts.allow_test_notification);
+    let mut backend = BackendHandle::new(
         rt.clone(),
         store,
         tokens,
         scheduler.clone(),
         native_notifications,
+        replies,
     );
+
+    if let Some(path) = &db_path
+        && let Ok(path) = std::path::absolute(path)
+        && let Some(data_dir) = path.parent()
+    {
+        let default_dir = default_db_path().parent() == Some(data_dir);
+        backend.start_mcp(data_dir, default_dir, offline, owns_lock);
+    }
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     if !opts.demo_seed {
         let _guard = rt.enter();
-        let _handle = scheduler.spawn_periodic_loop(shutdown_rx);
+        let _handle = scheduler.spawn_periodic_loop(shutdown_rx.clone());
+    }
+    if owns_lock && !offline {
+        backend.start_notification_workers(shutdown_rx);
     }
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            ui::theme::install(cx);
+            if let Some(mode) = appearance_override(std::env::args()) {
+                Theme::change(mode, None, cx);
+            }
+            feedback::configure_toasts(cx);
             keybindings::register_keybindings(cx);
+            // Screenshots: pick a theme without changing the system appearance.
+            match opts.theme.as_deref() {
+                Some("light") => Theme::change(ThemeMode::Light, None, cx),
+                Some("dark") => Theme::change(ThemeMode::Dark, None, cx),
+                _ => {}
+            }
             if settings.notifications_enabled {
                 native_notifications.authorize();
+            }
+            if backend.mcp_status().level == McpAccessLevel::ReadDraftAndSend {
+                backend.authorize_reply_notifications();
             }
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                     None,
-                    size(px(1280.), px(800.)),
+                    {
+                        let (w, h) = opts.window_size.unwrap_or((1280., 800.));
+                        size(px(w), px(h))
+                    },
                     cx,
                 ))),
                 titlebar: Some(TitlebarOptions {

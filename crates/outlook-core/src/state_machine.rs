@@ -209,7 +209,7 @@ pub fn apply_transition(
                     consecutive_errors: errors,
                     next_retry_at: retry_at,
                     last_error_code: Some(sanitize_error_message(&code, 64)),
-                    last_error_message: Some(sanitize_error_message(&message, 240)),
+                    last_error_message: Some(sanitize_error_message(&message, 400)),
                 },
                 clear_tokens: false,
             }

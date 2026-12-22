@@ -1,0 +1,25 @@
+{
+  "name": "outlook-mcp",
+  "version": "0.3.0",
+  "private": true,
+  "type": "module",
+  "description": "stdio MCP server of Outlook Desktop",
+  "scripts": {
+    "build": "node build.mjs",
+    "compile": "node build.mjs --compile",
+    "typecheck": "tsc --noEmit",
+    "test": "node build.mjs && node --test --test-concurrency=4 test/*.test.mjs"
+  },
+  "dependencies": {
+    "mcp-use": "2.12.3",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "22.19.1",
+    "esbuild": "0.28.2",
+    "typescript": "5.9.3"
+  },
+  "engines": {
+    "node": ">=22.13"
+  }
+}

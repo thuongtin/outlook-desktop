@@ -1,23 +1,36 @@
 use gpui_kit::component::button::*;
 use gpui_kit::component::input::Input;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::table::DataTable;
 use gpui_kit::component::*;
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use outlook_core::AccountStatus;
 
 use crate::bridge::open_url_in_browser;
+use crate::feedback::{Copied, error_toast};
 use crate::state::{ActiveLoginBanner, OutlookAppView};
+use crate::ui;
+use crate::views::accounts_table::compact_email_width;
+use crate::views::copy_button;
 
 pub fn render_accounts_view(
     view: &OutlookAppView,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &mut Context<OutlookAppView>,
 ) -> AnyElement {
+    let window_width = f32::from(window.viewport_size().width);
+    let email_width = compact_email_width(window_width);
+    let compact = email_width.is_some();
+    view.accounts_table.update(cx, |table, cx| {
+        if table.delegate_mut().set_email_width(email_width) {
+            table.refresh(cx);
+        }
+    });
     let theme = cx.theme();
     let border = theme.border;
     let muted = theme.muted_foreground;
-    let secondary = theme.secondary;
 
     let count_of = |s: AccountStatus| view.accounts.iter().filter(|a| a.status == s).count();
     let selected_count = view.accounts_table.read(cx).selected_row_count(cx);
@@ -30,51 +43,55 @@ pub fn render_accounts_view(
         .overflow_hidden()
         .child(
             // Header toolbar
-            div()
-                .h_flex()
-                .flex_shrink_0()
-                .items_center()
-                .justify_between()
-                .h(px(52.))
-                .px_5()
-                .border_b_1()
-                .border_color(border)
+            ui::page_header(cx)
                 .child(
                     div()
                         .h_flex()
                         .items_center()
                         .gap_2()
+                        .min_w_0()
+                        .child(
+                            ui::page_title(format!("Accounts ({})", view.accounts.len()))
+                                .flex_shrink_0(),
+                        )
                         .child(
                             div()
-                                .text_base()
-                                .font_semibold()
-                                .child(format!("Accounts ({})", view.accounts.len())),
-                        )
-                        .child(div().text_xs().text_color(muted).child(
-                            if visible_rows != view.accounts.len() {
-                                format!("Showing {visible_rows}")
-                            } else {
-                                "Shift+Click / Cmd+A to multi-select".into()
-                            },
-                        )),
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(if visible_rows != view.accounts.len() {
+                                    format!("Showing {visible_rows}")
+                                } else {
+                                    if cfg!(target_os = "macos") {
+                                        "Shift+Click / Cmd+A to multi-select".into()
+                                    } else {
+                                        "Shift+Click / Ctrl+A to multi-select".into()
+                                    }
+                                }),
+                        ),
                 )
                 .child(
                     div()
                         .h_flex()
+                        .flex_shrink_0()
                         .gap_2()
                         .child(
-                            Button::new("btn-quick-add")
-                                .outline()
-                                .small()
-                                .label("+ Add / Sign In")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.show_quick_add = !this.show_quick_add;
-                                    cx.notify();
-                                })),
+                            ui::toggle(
+                                Button::new("btn-quick-add")
+                                    .small()
+                                    .label("+ Add / Sign In"),
+                                view.show_quick_add,
+                                cx,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_quick_add = !this.show_quick_add;
+                                cx.notify();
+                            })),
                         )
                         .child(
                             Button::new("btn-import-list")
-                                .outline()
+                                .secondary()
                                 .small()
                                 .label("Import List...")
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -83,7 +100,14 @@ pub fn render_accounts_view(
                         )
                         .child(
                             Button::new("btn-check-all")
-                                .primary()
+                                // The quick-add bar brings its own primary action.
+                                .map(|b| {
+                                    if view.show_quick_add {
+                                        b.secondary()
+                                    } else {
+                                        b.primary()
+                                    }
+                                })
                                 .small()
                                 .label("Check All Now")
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -97,91 +121,149 @@ pub fn render_accounts_view(
                 ),
         );
 
+    let surface = ui::color(ui::palette(cx).surface);
     if view.show_quick_add {
-        content = content.child(
-            div()
-                .h_flex()
-                .flex_shrink_0()
-                .items_center()
-                .gap_2()
-                .px_5()
-                .py_3()
-                .bg(secondary)
-                .border_b_1()
-                .border_color(border)
-                .child(
-                    div()
-                        .w(px(280.))
-                        .child(Input::new(&view.quick_add_email_input)),
-                )
-                .child(
-                    Button::new("btn-quick-browser")
-                        .primary()
-                        .small()
-                        .label("Sign in (Browser)")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            let email = this.quick_add_email_input.read(cx).value().to_string();
-                            match this.backend.add_single_account_for_login(&email) {
-                                Ok(acct) => {
-                                    this.show_quick_add = false;
-                                    this.refresh_from_store(cx);
-                                    this.backend.start_browser_login(acct.id);
+        content =
+            content.child(
+                div()
+                    .h_flex()
+                    .flex_shrink_0()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .px_5()
+                    .py_3()
+                    .bg(surface)
+                    .border_b_1()
+                    .border_color(border)
+                    .child(div().flex_1().min_w(px(160.)).max_w(px(320.)).child(
+                        Input::new(&view.quick_add_email_input).bg(crate::ui::field_fill(cx)),
+                    ))
+                    .child(
+                        Button::new("btn-quick-browser")
+                            .primary()
+                            .small()
+                            .label("Sign in (Browser)")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let email = this.quick_add_email_input.read(cx).value().to_string();
+                                match this.backend.add_single_account_for_login(&email) {
+                                    Ok(acct) => {
+                                        this.show_quick_add = false;
+                                        this.refresh_from_store(cx);
+                                        this.backend.start_browser_login(acct.id);
+                                    }
+                                    Err(err) => {
+                                        window.push_notification(error_toast(err), cx);
+                                    }
                                 }
-                                Err(err) => {
-                                    window.push_notification(Notification::error(err), cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("btn-quick-device")
+                            .secondary()
+                            .small()
+                            .label("Sign in (Device Code)")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let email = this.quick_add_email_input.read(cx).value().to_string();
+                                match this.backend.add_single_account_for_login(&email) {
+                                    Ok(acct) => {
+                                        this.show_quick_add = false;
+                                        this.refresh_from_store(cx);
+                                        this.backend.start_device_code_login(acct.id);
+                                    }
+                                    Err(err) => {
+                                        window.push_notification(error_toast(err), cx);
+                                    }
                                 }
-                            }
-                        })),
-                )
-                .child(
-                    Button::new("btn-quick-device")
-                        .outline()
-                        .small()
-                        .label("Sign in (Device Code)")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            let email = this.quick_add_email_input.read(cx).value().to_string();
-                            match this.backend.add_single_account_for_login(&email) {
-                                Ok(acct) => {
-                                    this.show_quick_add = false;
-                                    this.refresh_from_store(cx);
-                                    this.backend.start_device_code_login(acct.id);
-                                }
-                                Err(err) => {
-                                    window.push_notification(Notification::error(err), cx);
-                                }
-                            }
-                        })),
-                )
-                .child(
-                    Button::new("btn-quick-close")
-                        .ghost()
-                        .small()
-                        .label("Cancel")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.show_quick_add = false;
-                            cx.notify();
-                        })),
-                ),
-        );
+                            })),
+                    )
+                    .child(
+                        Button::new("btn-quick-close")
+                            .ghost()
+                            .small()
+                            .label("Cancel")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_quick_add = false;
+                                cx.notify();
+                            })),
+                    ),
+            );
     }
 
     if let Some(banner) = &view.active_login {
-        content = content.child(render_login_banner(banner, cx));
+        content = content.child(render_login_banner(view, banner, cx));
     }
 
-    let status_pill = |id: &'static str, label: String, filter: Option<AccountStatus>| {
-        let active = view.status_filter == filter;
-        let mut b = Button::new(id).small().label(label);
-        if active {
-            b = b.primary();
-        } else {
-            b = b.ghost();
+    let statuses: [(&'static str, &'static str, Option<AccountStatus>); 7] = [
+        ("pill-all", "All", None),
+        ("pill-ok", "OK", Some(AccountStatus::Ok)),
+        (
+            "pill-not-logged",
+            "Not logged in",
+            Some(AccountStatus::NotLoggedIn),
+        ),
+        ("pill-expired", "Expired", Some(AccountStatus::TokenExpired)),
+        (
+            "pill-locked",
+            "Locked",
+            Some(AccountStatus::LockedNeedsVerification),
+        ),
+        (
+            "pill-rate",
+            "Rate limited",
+            Some(AccountStatus::RateLimited),
+        ),
+        ("pill-err", "Error", Some(AccountStatus::Error)),
+    ];
+    let entries: Vec<_> = statuses
+        .into_iter()
+        .map(|(id, name, filter)| {
+            let n = filter.map_or(view.accounts.len(), count_of);
+            (id, format!("{name} ({n})"), filter)
+        })
+        .collect();
+
+    // Seven pills do not fit a narrow window on one line, so they fold into
+    // a menu there.
+    let filters: AnyElement = if compact {
+        let current = entries
+            .iter()
+            .find(|(_, _, filter)| *filter == view.status_filter)
+            .map_or_else(String::new, |(_, label, _)| label.clone());
+        let target = cx.entity().downgrade();
+        let selected = view.status_filter;
+        Button::new("status-filter")
+            .secondary()
+            .small()
+            .label(format!("Status: {current}"))
+            .dropdown_caret(true)
+            .dropdown_menu(move |mut menu, _, _| {
+                for (_, label, filter) in entries.clone() {
+                    let target = target.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(label)
+                            .checked(filter == selected)
+                            .on_click(move |_, _, cx| {
+                                let _ = target.update(cx, |this, cx| {
+                                    this.set_status_filter(filter, cx);
+                                });
+                            }),
+                    );
+                }
+                menu
+            })
+            .into_any_element()
+    } else {
+        let mut pills = div().h_flex().gap_0p5();
+        for (id, label, filter) in entries {
+            let pill = Button::new(id).xsmall().h_6().px_1p5().label(label);
+            pills = pills.child(
+                ui::segment(pill, view.status_filter == filter, cx).on_click(
+                    cx.listener(move |this, _, _, cx| this.set_status_filter(filter, cx)),
+                ),
+            );
         }
-        b.on_click(cx.listener(move |this, _, _, cx| {
-            this.status_filter = filter;
-            this.sync_accounts_table(cx);
-            cx.notify();
-        }))
+        pills.into_any_element()
     };
 
     // Filter row
@@ -192,65 +274,24 @@ pub fn render_accounts_view(
             .items_center()
             .justify_between()
             .px_5()
-            .py_2p5()
+            .py_2()
             .gap_2()
             .border_b_1()
             .border_color(border)
+            .child(div().flex_shrink_0().child(filters))
             .child(
-                div()
-                    .h_flex()
-                    .flex_wrap()
-                    .gap_1()
-                    .child(status_pill(
-                        "pill-all",
-                        format!("All ({})", view.accounts.len()),
-                        None,
-                    ))
-                    .child(status_pill(
-                        "pill-ok",
-                        format!("OK ({})", count_of(AccountStatus::Ok)),
-                        Some(AccountStatus::Ok),
-                    ))
-                    .child(status_pill(
-                        "pill-not-logged",
-                        format!("Not logged in ({})", count_of(AccountStatus::NotLoggedIn)),
-                        Some(AccountStatus::NotLoggedIn),
-                    ))
-                    .child(status_pill(
-                        "pill-expired",
-                        format!("Expired ({})", count_of(AccountStatus::TokenExpired)),
-                        Some(AccountStatus::TokenExpired),
-                    ))
-                    .child(status_pill(
-                        "pill-locked",
-                        format!(
-                            "Locked ({})",
-                            count_of(AccountStatus::LockedNeedsVerification)
-                        ),
-                        Some(AccountStatus::LockedNeedsVerification),
-                    ))
-                    .child(status_pill(
-                        "pill-rate",
-                        format!("Rate limited ({})", count_of(AccountStatus::RateLimited)),
-                        Some(AccountStatus::RateLimited),
-                    ))
-                    .child(status_pill(
-                        "pill-err",
-                        format!("Error ({})", count_of(AccountStatus::Error)),
-                        Some(AccountStatus::Error),
-                    )),
-            )
-            .child(
-                div()
-                    .w(px(210.))
-                    .flex_shrink_0()
-                    .child(Input::new(&view.account_filter_input).small()),
+                div().flex_1().min_w_0().max_w(px(210.)).child(
+                    Input::new(&view.account_filter_input)
+                        .small()
+                        .bg(crate::ui::field_fill(cx)),
+                ),
             ),
     );
 
     // Multi-select bulk actions bar (appears when 2+ rows are selected via Shift/Cmd+Click or Cmd+A)
     if selected_count > 1 {
-        let accent_bg: Hsla = hsla(210. / 360., 0.90, 0.40, 0.08);
+        let p = ui::palette(cx);
+        let (accent_bg, accent_text) = (ui::color(p.selected), ui::color(p.accent_text));
         content = content.child(
             div()
                 .h_flex()
@@ -266,7 +307,7 @@ pub fn render_accounts_view(
                     div()
                         .text_xs()
                         .font_semibold()
-                        .text_color(rgb(0x0A66C2))
+                        .text_color(accent_text)
                         .child(format!("{selected_count} accounts selected")),
                 )
                 .child(
@@ -276,7 +317,7 @@ pub fn render_accounts_view(
                         .gap_1p5()
                         .child(
                             Button::new("bulk-check")
-                                .xsmall()
+                                .small()
                                 .primary()
                                 .label("Check Selected")
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -295,8 +336,8 @@ pub fn render_accounts_view(
                         )
                         .child(
                             Button::new("bulk-signout")
-                                .xsmall()
-                                .outline()
+                                .small()
+                                .secondary()
                                 .label("Sign Out")
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     let ids = this.selected_account_ids(cx);
@@ -314,7 +355,7 @@ pub fn render_accounts_view(
                         )
                         .child(
                             Button::new("bulk-delete")
-                                .xsmall()
+                                .small()
                                 .danger()
                                 .label("Delete")
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -333,7 +374,7 @@ pub fn render_accounts_view(
                         )
                         .child(
                             Button::new("bulk-clear")
-                                .xsmall()
+                                .small()
                                 .ghost()
                                 .label("Clear")
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -351,17 +392,21 @@ pub fn render_accounts_view(
         .child(
             div().flex_1().min_h_0().w_full().px_3().py_1().child(
                 DataTable::new(&view.accounts_table)
-                    .stripe(true)
+                    .stripe(false)
                     .bordered(false),
             ),
         )
         .into_any_element()
 }
 
-fn render_login_banner(banner: &ActiveLoginBanner, cx: &mut Context<OutlookAppView>) -> AnyElement {
-    let theme = cx.theme();
+fn render_login_banner(
+    view: &OutlookAppView,
+    banner: &ActiveLoginBanner,
+    cx: &mut Context<OutlookAppView>,
+) -> AnyElement {
+    let theme = cx.theme().clone();
     let border = theme.border;
-    let secondary = theme.secondary;
+    let secondary = ui::color(ui::palette(cx).surface);
 
     match banner {
         ActiveLoginBanner::Browser {
@@ -403,7 +448,7 @@ fn render_login_banner(banner: &ActiveLoginBanner, cx: &mut Context<OutlookAppVi
                         .gap_2()
                         .child(
                             Button::new("banner-reopen")
-                                .outline()
+                                .secondary()
                                 .small()
                                 .label("Open Browser Again")
                                 .on_click(move |_, _, _| open_url_in_browser(&url)),
@@ -429,6 +474,7 @@ fn render_login_banner(banner: &ActiveLoginBanner, cx: &mut Context<OutlookAppVi
         } => {
             let aid = *account_id;
             let code = challenge.user_code.clone();
+            let copied = view.copy_feedback.is(Copied::DeviceCode(aid));
             let uri = challenge.verification_uri.clone();
             div()
                 .h_flex()
@@ -462,17 +508,14 @@ fn render_login_banner(banner: &ActiveLoginBanner, cx: &mut Context<OutlookAppVi
                         .h_flex()
                         .gap_2()
                         .child(
-                            Button::new("dc-copy")
-                                .outline()
+                            copy_button("dc-copy", "Copy Code", copied)
+                                .secondary()
                                 .small()
-                                .label("Copy Code")
-                                .on_click(move |_, window, cx| {
+                                .min_w(px(112.))
+                                .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.write_to_clipboard(ClipboardItem::new_string(code.clone()));
-                                    window.push_notification(
-                                        Notification::success("Device code copied"),
-                                        cx,
-                                    );
-                                }),
+                                    this.flash_copied(Copied::DeviceCode(aid), cx);
+                                })),
                         )
                         .child(
                             Button::new("dc-open")

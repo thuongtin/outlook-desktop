@@ -3,13 +3,12 @@ use gpui_kit::component::input::Input;
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::scroll::ScrollableElement;
-use gpui_kit::component::tag::Tag;
 use gpui_kit::component::*;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
-use outlook_core::AccountStatus;
 
 use crate::state::OutlookAppView;
+use crate::ui;
 use crate::views::format_relative_ts;
 use crate::views::mailbox_reader::render_message_reader;
 
@@ -17,19 +16,18 @@ const MAX_PICKER_ACCOUNTS: usize = 50;
 
 pub fn render_mailbox_view(
     view: &OutlookAppView,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &mut Context<OutlookAppView>,
 ) -> AnyElement {
     let theme = cx.theme();
     let border = theme.border;
     let muted = theme.muted_foreground;
     let bg = theme.background;
-    let accent_blue = rgb(0x0A66C2);
-    let selected_row_bg: Hsla = hsla(210. / 360., 0.90, 0.40, 0.10);
-    let hover_row_bg: Hsla = hsla(0., 0., 0.5, 0.06);
-    let otp_pill_bg = rgb(0xFEF3C7);
-    let otp_pill_border = rgb(0xFDE68A);
-    let otp_pill_fg = rgb(0x92400E);
+    let p = ui::palette(cx);
+    let accent = ui::color(p.accent);
+    let accent_text = ui::color(p.accent_text);
+    let selected_row_bg = ui::color(p.selected);
+    let hover_row_bg = ui::color(p.surface);
 
     let selected_acct = view
         .selected_account_id
@@ -41,7 +39,7 @@ pub fn render_mailbox_view(
         .map(|a| a.email.clone())
         .unwrap_or_else(|| format!("All Accounts ({total_accounts})"));
     let scope_proto = selected_acct.map(|a| a.protocol.label().to_owned());
-    let scope_dot = selected_acct.map(|a| status_dot_color(a.status));
+    let scope_dot = selected_acct.map(|a| ui::status_dot(a.status, cx));
 
     // Top 52px macOS Mailbox toolbar with scalable Account Switcher
     let mut scope_btn = div()
@@ -64,13 +62,13 @@ pub fn render_mailbox_view(
         }));
 
     if let Some(dot) = scope_dot {
-        scope_btn = scope_btn.child(div().size(px(8.)).rounded_full().flex_shrink_0().bg(dot));
+        scope_btn = scope_btn.child(dot);
     } else {
         scope_btn = scope_btn.child(
             Icon::empty()
                 .path("icons/inbox.svg")
                 .size_4()
-                .text_color(accent_blue),
+                .text_color(accent_text),
         );
     }
 
@@ -130,47 +128,36 @@ pub fn render_mailbox_view(
                 .items_center()
                 .gap_2()
                 .child(
-                    div()
-                        .h_flex()
-                        .items_center()
-                        .p_0p5()
-                        .rounded_lg()
-                        .bg(theme.secondary)
-                        .gap_0p5()
-                        .child({
-                            let b = Button::new("mb-filter-all").xsmall().label("All");
-                            (if !view.mailbox_otp_only {
-                                b.primary()
-                            } else {
-                                b.ghost()
-                            })
-                            .on_click(cx.listener(
-                                |this, _, _, cx| {
-                                    this.mailbox_otp_only = false;
-                                    this.refresh_mailbox_data();
-                                    cx.notify();
-                                },
-                            ))
-                        })
-                        .child({
-                            let b = Button::new("mb-filter-otp").xsmall().label("OTP Only");
-                            (if view.mailbox_otp_only {
-                                b.primary()
-                            } else {
-                                b.ghost()
-                            })
-                            .on_click(cx.listener(
-                                |this, _, _, cx| {
-                                    this.mailbox_otp_only = true;
-                                    this.refresh_mailbox_data();
-                                    cx.notify();
-                                },
-                            ))
-                        }),
+                    ui::segment_track(cx)
+                        .flex_nowrap()
+                        .child(
+                            ui::segment(
+                                Button::new("mb-filter-all").small().label("All"),
+                                !view.mailbox_otp_only,
+                                cx,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.mailbox_otp_only = false;
+                                this.refresh_mailbox_data();
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            ui::segment(
+                                Button::new("mb-filter-otp").small().label("OTP Only"),
+                                view.mailbox_otp_only,
+                                cx,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.mailbox_otp_only = true;
+                                this.refresh_mailbox_data();
+                                cx.notify();
+                            })),
+                        ),
                 )
                 .child(if let Some(aid) = view.selected_account_id {
                     Button::new("mb-check-acct")
-                        .primary()
+                        .secondary()
                         .small()
                         .icon(Icon::empty().path("icons/refresh-cw.svg"))
                         .label("Check Account")
@@ -184,7 +171,7 @@ pub fn render_mailbox_view(
                         .into_any_element()
                 } else {
                     Button::new("mb-check-all")
-                        .primary()
+                        .secondary()
                         .small()
                         .icon(Icon::empty().path("icons/refresh-cw.svg"))
                         .label("Check All")
@@ -258,8 +245,8 @@ pub fn render_mailbox_view(
 
         list_header = list_header.child(
             Button::new("mb-folder-dropdown")
-                .xsmall()
-                .outline()
+                .small()
+                .ghost()
                 .label(current_folder_name)
                 .icon(Icon::empty().path("icons/chevron-down.svg"))
                 .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _window, _cx| {
@@ -310,7 +297,7 @@ pub fn render_mailbox_view(
     }
 
     // Message list rows (Apple Mail style)
-    let mut msg_list = div().v_flex().w_full();
+    let mut msg_list = div().v_flex().w_full().p_1p5().gap_0p5();
     if view.messages.is_empty() {
         msg_list = msg_list.child(
             div()
@@ -353,11 +340,11 @@ pub fn render_mailbox_view(
                 .items_start()
                 .w_full()
                 .min_w_0()
-                .pr_3p5()
-                .py_3()
-                .gap_2p5()
-                .border_b_1()
-                .border_color(border)
+                .pl_2()
+                .pr_2p5()
+                .py_2p5()
+                .gap_2()
+                .rounded_lg()
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.selected_message_id = Some(mid);
@@ -368,11 +355,8 @@ pub fn render_mailbox_view(
 
             row = if selected {
                 row.bg(selected_row_bg)
-                    .pl(px(11.))
-                    .border_l_3()
-                    .border_color(accent_blue)
             } else {
-                row.pl(px(14.)).hover(move |s| s.bg(hover_row_bg))
+                row.hover(move |s| s.bg(hover_row_bg))
             };
 
             // Unread dot gutter
@@ -382,7 +366,7 @@ pub fn render_mailbox_view(
                     .size(px(7.))
                     .rounded_full()
                     .flex_shrink_0()
-                    .bg(accent_blue)
+                    .bg(accent)
             } else {
                 div().mt(px(5.)).size(px(7.)).flex_shrink_0()
             };
@@ -417,7 +401,13 @@ pub fn render_mailbox_view(
                                 .child(format_relative_ts(Some(msg.received_at))),
                         ),
                 )
-                .child(div().text_sm().font_medium().truncate().child(subj))
+                .child(
+                    div()
+                        .text_sm()
+                        .when(!msg.is_read, |el| el.font_semibold())
+                        .truncate()
+                        .child(subj),
+                )
                 .child(
                     div()
                         .h_flex()
@@ -435,20 +425,7 @@ pub fn render_mailbox_view(
                                 .child(msg.snippet.clone()),
                         )
                         .when_some(msg.otp_code.clone(), |el, otp| {
-                            el.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .rounded_md()
-                                    .bg(otp_pill_bg)
-                                    .border_1()
-                                    .border_color(otp_pill_border)
-                                    .text_xs()
-                                    .font_semibold()
-                                    .text_color(otp_pill_fg)
-                                    .child(otp),
-                            )
+                            el.child(ui::code_chip(otp, cx))
                         }),
                 );
 
@@ -466,7 +443,7 @@ pub fn render_mailbox_view(
         }
     }
 
-    let reader = render_message_reader(view, cx);
+    let reader = render_message_reader(view, window, cx);
 
     let mut root = div()
         .v_flex()
@@ -527,9 +504,10 @@ fn render_account_picker(
     let border = theme.border;
     let muted = theme.muted_foreground;
     let secondary = theme.secondary;
-    let accent_blue = rgb(0x0A66C2);
-    let active_bg: Hsla = hsla(210. / 360., 0.90, 0.40, 0.10);
-    let hover_bg: Hsla = hsla(0., 0., 0.5, 0.06);
+    let p = ui::palette(cx);
+    let accent_text = ui::color(p.accent_text);
+    let active_bg = ui::color(p.selected);
+    let hover_bg = ui::color(p.control);
 
     let q = view
         .mailbox_account_search_input
@@ -574,7 +552,7 @@ fn render_account_picker(
                     Icon::empty()
                         .path("icons/inbox.svg")
                         .size_4()
-                        .text_color(accent_blue),
+                        .text_color(accent_text),
                 )
                 .child(
                     div()
@@ -589,14 +567,14 @@ fn render_account_picker(
                 .items_center()
                 .gap_2()
                 .when(total_unread > 0, |el| {
-                    el.child(Tag::secondary().child(format!("{total_unread} unread")))
+                    el.child(ui::count_pill(format!("{total_unread} unread"), false, cx))
                 })
                 .when(all_selected, |el| {
                     el.child(
                         Icon::empty()
                             .path("icons/check.svg")
                             .size_4()
-                            .text_color(accent_blue),
+                            .text_color(accent_text),
                     )
                 }),
         );
@@ -630,13 +608,7 @@ fn render_account_picker(
                     .gap_2()
                     .flex_1()
                     .min_w_0()
-                    .child(
-                        div()
-                            .size(px(7.))
-                            .rounded_full()
-                            .flex_shrink_0()
-                            .bg(status_dot_color(acct.status)),
-                    )
+                    .child(ui::status_dot(acct.status, cx))
                     .child(div().text_sm().truncate().child(acct.email.clone())),
             )
             .child(
@@ -652,24 +624,14 @@ fn render_account_picker(
                             .child(acct.protocol.label()),
                     )
                     .when(acct.unread_count > 0, |el| {
-                        el.child(
-                            div()
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded_full()
-                                .bg(accent_blue)
-                                .text_xs()
-                                .font_semibold()
-                                .text_color(rgb(0xFFFFFF))
-                                .child(acct.unread_count.to_string()),
-                        )
+                        el.child(ui::count_pill(acct.unread_count, true, cx))
                     })
                     .when(is_selected, |el| {
                         el.child(
                             Icon::empty()
                                 .path("icons/check.svg")
                                 .size_4()
-                                .text_color(accent_blue),
+                                .text_color(accent_text),
                         )
                     }),
             );
@@ -718,9 +680,11 @@ fn render_account_picker(
                 .items_center()
                 .gap_2()
                 .child(
-                    div()
-                        .flex_1()
-                        .child(Input::new(&view.mailbox_account_search_input).small()),
+                    div().flex_1().child(
+                        Input::new(&view.mailbox_account_search_input)
+                            .small()
+                            .bg(crate::ui::field_fill(cx)),
+                    ),
                 )
                 .child(
                     Button::new("picker-close")
@@ -744,16 +708,4 @@ fn render_account_picker(
                 .child(div().p_1().child(list)),
         )
         .into_any_element()
-}
-
-fn status_dot_color(status: AccountStatus) -> Rgba {
-    match status {
-        AccountStatus::Ok => rgb(0x16A34A),
-        AccountStatus::NotLoggedIn => rgb(0x6B7280),
-        AccountStatus::LoggingIn => rgb(0x2563EB),
-        AccountStatus::TokenExpired => rgb(0xD97706),
-        AccountStatus::LockedNeedsVerification => rgb(0xDC2626),
-        AccountStatus::RateLimited => rgb(0x7C3AED),
-        AccountStatus::Error => rgb(0xEF4444),
-    }
 }

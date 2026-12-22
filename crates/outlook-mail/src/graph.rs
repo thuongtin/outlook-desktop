@@ -1,3 +1,5 @@
+use crate::imap::parse_imap_remote_id;
+use crate::reply_headers::bracketed;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -243,6 +245,47 @@ impl MailBackend for GraphBackend {
         Ok(folders)
     }
 
+    /// Display names are localized and a user folder may be called "Junk Email", so only
+    /// Graph's well-known `junkemail` folder says which one it is.
+    async fn find_junk_folder(
+        &self,
+        access_token: &SecretString,
+        _email: &str,
+        folders: &[RemoteFolder],
+    ) -> Result<Option<RemoteFolder>, MailError> {
+        let url = format!(
+            "{}/me/mailFolders/junkemail?$select=id,displayName,unreadItemCount,totalItemCount",
+            self.base_url
+        );
+        let resp = match self
+            .get_with_retry(&url, access_token, "application/json", &[], 2)
+            .await
+        {
+            Ok(resp) => resp,
+            Err(MailError::Http { status: 404, .. }) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        let found: GraphFolder = resp
+            .json()
+            .await
+            .map_err(|e| MailError::Network(e.to_string()))?;
+        // Keep the nested-path name and counts from the folder list when it has this folder.
+        let listed = folders.iter().find(|f| f.remote_id == found.id).cloned();
+        let folder = listed.unwrap_or(RemoteFolder {
+            remote_id: found.id,
+            display_name: found.display_name,
+            well_known_role: None,
+            unread_count: found.unread_item_count.unwrap_or(0),
+            total_count: found.total_item_count.unwrap_or(0),
+            imap_uidvalidity: None,
+            imap_last_uid: None,
+        });
+        Ok(Some(RemoteFolder {
+            well_known_role: Some("junk".into()),
+            ..folder
+        }))
+    }
+
     async fn fetch_messages(
         &self,
         access_token: &SecretString,
@@ -313,6 +356,36 @@ impl MailBackend for GraphBackend {
         Ok(out)
     }
 
+    /// Mail synced over IMAP keeps its IMAP id after the account signs in with
+    /// Graph; Graph only finds it by Message-ID.
+    async fn resolve_remote_id(
+        &self,
+        access_token: &SecretString,
+        stored_id: &str,
+        internet_message_id: &str,
+    ) -> Result<Option<String>, MailError> {
+        if parse_imap_remote_id(stored_id).is_none() {
+            return Ok(None);
+        }
+        let Some(internet_id) = bracketed(internet_message_id) else {
+            return Ok(None);
+        };
+        let mut url = url::Url::parse(&format!("{}/me/messages", self.base_url))
+            .map_err(|e| MailError::Network(e.to_string()))?;
+        let filter = format!("internetMessageId eq '{}'", internet_id.replace('\'', "''"));
+        url.query_pairs_mut()
+            .append_pair("$filter", &filter)
+            .append_pair("$select", "id");
+        let resp = self
+            .get_with_retry(url.as_str(), access_token, "application/json", &[], 2)
+            .await?;
+        let value: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| MailError::Network(e.to_string()))?;
+        Ok(value["value"][0]["id"].as_str().map(str::to_owned))
+    }
+
     async fn search_server(
         &self,
         access_token: &SecretString,
@@ -379,7 +452,6 @@ impl MailBackend for GraphBackend {
 fn infer_folder_role(name: &str) -> Option<String> {
     match name.trim().to_ascii_lowercase().as_str() {
         "inbox" => Some("inbox".into()),
-        "junk email" | "junk" | "spam" => Some("junk".into()),
         "sent items" | "sent" => Some("sent".into()),
         "drafts" => Some("drafts".into()),
         "archive" => Some("archive".into()),
@@ -775,5 +847,101 @@ mod tests {
                 .iter()
                 .any(|f| f.remote_id == "f-sub" && f.display_name == "Inbox/Receipts")
         );
+    }
+
+    #[tokio::test]
+    async fn a_message_synced_over_imap_is_looked_up_by_message_id() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/me/messages"))
+            .and(wiremock::matchers::query_param(
+                "$filter",
+                "internetMessageId eq '<m1@example.com>'",
+            ))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "value": [{ "id": "graph-1" }] })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let backend = GraphBackend::new(server.uri()).unwrap();
+        let tok = SecretString::new("access_tok");
+
+        let found = backend
+            .resolve_remote_id(&tok, "INBOX:7:42", "m1@example.com")
+            .await
+            .unwrap();
+        assert_eq!(found.as_deref(), Some("graph-1"));
+        let kept = backend
+            .resolve_remote_id(&tok, "AAMkAGI2", "<m1@example.com>")
+            .await
+            .unwrap();
+        assert_eq!(kept, None);
+    }
+
+    fn named(remote_id: &str, display_name: &str) -> RemoteFolder {
+        RemoteFolder {
+            remote_id: remote_id.into(),
+            display_name: display_name.into(),
+            well_known_role: None,
+            unread_count: 0,
+            total_count: 0,
+            imap_uidvalidity: None,
+            imap_last_uid: None,
+        }
+    }
+
+    async fn junk_of(server: &MockServer, folders: &[RemoteFolder]) -> Option<String> {
+        GraphBackend::new(server.uri())
+            .unwrap()
+            .find_junk_folder(&SecretString::from("t"), "a@outlook.com", folders)
+            .await
+            .unwrap()
+            .map(|f| {
+                assert_eq!(f.well_known_role.as_deref(), Some("junk"));
+                f.remote_id
+            })
+    }
+
+    #[tokio::test]
+    async fn junk_folder_comes_from_the_well_known_lookup_not_the_name() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/me/mailFolders/junkemail"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "AAMk-junk", "displayName": "Courrier indesirable"
+            })))
+            .mount(&server)
+            .await;
+        // User folders with Junk-like names are not the Junk folder.
+        let folders = [named("s", "Spam"), named("u", "Junk Email")];
+        assert_eq!(junk_of(&server, &folders).await, Some("AAMk-junk".into()));
+        // Listing never assigns the role by name.
+        assert_eq!(infer_folder_role("Junk Email"), None);
+    }
+
+    #[tokio::test]
+    async fn a_missing_junk_folder_is_none_and_throttling_is_an_error() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/me/mailFolders/junkemail"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        assert_eq!(junk_of(&server, &[]).await, None);
+
+        server.reset().await;
+        Mock::given(method("GET"))
+            .and(path("/me/mailFolders/junkemail"))
+            .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "1"))
+            .mount(&server)
+            .await;
+        let err = GraphBackend::new(server.uri())
+            .unwrap()
+            .find_junk_folder(&SecretString::from("t"), "a@outlook.com", &[])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, MailError::RateLimited { .. }));
     }
 }

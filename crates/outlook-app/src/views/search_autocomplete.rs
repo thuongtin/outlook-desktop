@@ -3,6 +3,7 @@ use gpui_kit::*;
 
 use crate::autocomplete::{AutocompleteState, SuggestionKind};
 use crate::state::OutlookAppView;
+use crate::ui;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AutocompleteHost {
@@ -16,16 +17,13 @@ pub fn render_autocomplete_panel(
     host: AutocompleteHost,
     cx: &mut Context<OutlookAppView>,
 ) -> AnyElement {
+    let p = ui::palette(cx);
     let theme = cx.theme();
     let border = theme.border;
     let muted = theme.muted_foreground;
-    let secondary = theme.secondary;
-    let bg = theme.background;
-    let accent_blue = rgb(0x0A66C2);
-    let selected_bg: Hsla = hsla(211.0 / 360.0, 0.90, 0.45, 0.12);
-    let selected_border: Hsla = hsla(211.0 / 360.0, 0.80, 0.65, 0.55);
-    let hover_bg: Hsla = hsla(0.0, 0.0, 0.5, 0.06);
-    let badge_bg = hsla(211.0 / 360.0, 0.85, 0.50, 0.13);
+    let accent = ui::color(p.accent_text);
+    let chrome = ui::color(p.chrome);
+    let hover = ui::color(p.control);
 
     let selected_idx = ac.nav.current(ac.suggestions.len());
 
@@ -88,8 +86,8 @@ pub fn render_autocomplete_panel(
                             .cursor_pointer()
                             .text_xs()
                             .font_medium()
-                            .text_color(accent_blue)
-                            .hover(move |s| s.bg(hover_bg))
+                            .text_color(accent)
+                            .hover(move |s| s.bg(hover))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _, window, cx| {
@@ -112,7 +110,7 @@ pub fn render_autocomplete_panel(
                 }
             ));
 
-            let mut row = div()
+            let row = div()
                 .id(row_id)
                 .h_flex()
                 .items_center()
@@ -120,9 +118,6 @@ pub fn render_autocomplete_panel(
                 .px_2p5()
                 .py_1p5()
                 .gap_2()
-                .rounded_md()
-                .border_1()
-                .cursor_pointer()
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, window, cx| {
@@ -144,22 +139,10 @@ pub fn render_autocomplete_panel(
                         .gap_2()
                         .flex_1()
                         .min_w_0()
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded_md()
-                                .bg(if is_selected { badge_bg } else { secondary })
-                                .text_xs()
-                                .font_semibold()
-                                .text_color(if is_selected {
-                                    accent_blue.into()
-                                } else {
-                                    muted
-                                })
-                                .child(item.badge.clone()),
-                        )
+                        .child(ui::badge(
+                            item.badge.clone(),
+                            if is_selected { p.busy } else { p.idle },
+                        ))
                         .child(
                             div()
                                 .text_sm()
@@ -178,25 +161,9 @@ pub fn render_autocomplete_panel(
                         ),
                 );
 
+            let mut row = ui::list_row(row, is_selected, cx);
             if is_selected {
-                row = row.bg(selected_bg).border_color(selected_border).child(
-                    div()
-                        .flex_shrink_0()
-                        .px_1p5()
-                        .py_0p5()
-                        .rounded_md()
-                        .bg(bg)
-                        .border_1()
-                        .border_color(selected_border)
-                        .text_xs()
-                        .font_semibold()
-                        .text_color(accent_blue)
-                        .child("Tab"),
-                );
-            } else {
-                row = row
-                    .border_color(transparent_black())
-                    .hover(move |s| s.bg(hover_bg));
+                row = row.child(ui::keycap("Tab", cx));
             }
 
             list = list.child(row);
@@ -210,7 +177,7 @@ pub fn render_autocomplete_panel(
         .justify_between()
         .px_3()
         .py_1p5()
-        .bg(secondary)
+        .bg(chrome)
         .border_t_1()
         .border_color(border)
         .text_xs()
@@ -222,20 +189,14 @@ pub fn render_autocomplete_panel(
             if ac.suggestions.len() == 1 { "" } else { "s" }
         )));
 
-    let mut container = div()
-        .v_flex()
+    let container = match host {
+        AutocompleteHost::SearchBox => ui::floating(cx),
+        AutocompleteHost::CommandPalette => div().v_flex().overflow_hidden(),
+    };
+    container
         .w_full()
-        .bg(bg)
-        .overflow_hidden()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
-
-    if host == AutocompleteHost::SearchBox {
-        container = container
-            .rounded_lg()
-            .border_1()
-            .border_color(border)
-            .shadow_lg();
-    }
-
-    container.child(list).child(footer).into_any_element()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(list)
+        .child(footer)
+        .into_any_element()
 }

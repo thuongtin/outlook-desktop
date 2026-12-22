@@ -12,6 +12,7 @@ use outlook_core::import::{
 };
 use outlook_store::ImportSummary;
 
+use crate::feedback::error_toast;
 use crate::state::OutlookAppView;
 
 pub const IMPORT_PARSE_DEBOUNCE_MS: u64 = 200;
@@ -71,6 +72,8 @@ pub fn should_mask_pasted_payload(text: &str) -> bool {
 
 pub struct ImportModalState {
     pub open: bool,
+    /// Counts closes, so a late file dialog result can be told apart.
+    session: u64,
     pub raw_text: Arc<str>,
     pub masked_summary: ImportMaskedSummary,
     pub show_raw_editor: bool,
@@ -94,6 +97,7 @@ impl ImportModalState {
     pub fn new(open: bool) -> Self {
         Self {
             open,
+            session: 0,
             raw_text: Arc::from(""),
             masked_summary: ImportMaskedSummary::default(),
             show_raw_editor: false,
@@ -115,6 +119,21 @@ impl ImportModalState {
             last_parse_ms: None,
             preview_scroll: UniformListScrollHandle::new(),
         }
+    }
+
+    pub fn close(&mut self) {
+        self.open = false;
+        self.session = self.session.wrapping_add(1);
+    }
+
+    /// Taken when a file dialog is opened, to pass to `accepts_pick`.
+    pub fn session(&self) -> u64 {
+        self.session
+    }
+
+    /// Whether the modal that asked for a file is still there to take it.
+    pub fn accepts_pick(&self, session: u64) -> bool {
+        self.open && self.session == session && !self.is_importing()
     }
 
     pub fn is_importing(&self) -> bool {
@@ -274,7 +293,7 @@ impl OutlookAppView {
         if !self.import_modal.open {
             return;
         }
-        self.import_modal.open = false;
+        self.import_modal.close();
         self.import_modal.cancel_pending_parse();
         if self.import_modal.show_raw_editor {
             let current = self.import_input.read(cx).value().to_string();
@@ -524,7 +543,7 @@ impl OutlookAppView {
                             view.import_modal.override_error = Some(err);
                         }
                         window.push_notification(
-                            Notification::error("Fix token override error before importing"),
+                            error_toast("Fix token override error before importing"),
                             cx,
                         );
                     }
@@ -535,14 +554,11 @@ impl OutlookAppView {
                         );
                     }
                     ImportJobResult::Failed(e) => {
-                        window.push_notification(
-                            Notification::error(format!("Import failed: {e}")),
-                            cx,
-                        );
+                        window.push_notification(error_toast(format!("Import failed: {e}")), cx);
                     }
                     ImportJobResult::Succeeded(sum) => {
                         if draft_unchanged {
-                            view.import_modal.open = false;
+                            view.import_modal.close();
                             view.import_modal.clear();
                             view.set_import_editor_silently(String::new(), window, cx);
                         }

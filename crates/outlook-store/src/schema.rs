@@ -1,3 +1,5 @@
+use crate::schema_v3::migrate_v3;
+use crate::schema_v4::migrate_v4;
 use std::path::Path;
 
 use rusqlite::Connection;
@@ -226,6 +228,12 @@ pub fn run_migrations(conn: &Connection) -> rusqlite::Result<()> {
             "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', '2')",
             [],
         )?;
+    }
+    if version < 3 {
+        migrate_v3(conn)?;
+    }
+    if version < 4 {
+        migrate_v4(conn)?;
     }
     Ok(())
 }

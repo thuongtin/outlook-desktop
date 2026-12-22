@@ -1,24 +1,37 @@
 use gpui_kit::component::button::*;
-use gpui_kit::component::notification::Notification;
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::*;
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use outlook_core::ReplyMode;
+
+use crate::feedback::Copied;
+use crate::keybindings::primary_mod_label;
 use crate::state::{BodyViewMode, OutlookAppView};
-use crate::views::format_relative_ts;
+use crate::ui;
+use crate::views::compose::render_compose;
+use crate::views::selectable_text::{full_copy_text, selectable_document, selectable_plain};
+use crate::views::{copy_button, format_relative_ts};
 
 pub fn render_message_reader(
     view: &OutlookAppView,
+    window: &mut Window,
     cx: &mut Context<OutlookAppView>,
 ) -> AnyElement {
     let theme = cx.theme();
     let border = theme.border;
     let muted = theme.muted_foreground;
     let secondary = theme.secondary;
-    let accent_blue = rgb(0x0A66C2);
-    let avatar_bg: Hsla = hsla(210. / 360., 0.90, 0.40, 0.12);
+    let p = ui::palette(cx);
+    let accent_text = ui::color(p.accent_text);
+    let avatar_bg = ui::color(p.selected);
+    let code_tone = p.code;
+    let mono = theme.mono_font_family.clone();
+    // Send is the primary action while a reply is open.
+    let replying = view.compose.session.is_some();
 
     let Some(detail) = view
         .selected_detail
@@ -39,15 +52,18 @@ pub fn render_message_reader(
                         .min_w_0()
                         .p_6()
                         .gap_3()
-                        .child(div().text_lg().font_semibold().child(m.subject.clone()))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(muted)
-                                .truncate()
-                                .child(format!("From: {} <{}>", m.sender_name, m.sender_email)),
-                        )
-                        .child(div().text_sm().child(m.snippet.clone())),
+                        .child(div().text_lg().font_semibold().child(selectable_plain(
+                            SharedString::from(format!("preview-subject-{}", m.id)),
+                            m.subject.clone(),
+                        )))
+                        .child(div().text_xs().text_color(muted).child(selectable_plain(
+                            SharedString::from(format!("preview-from-{}", m.id)),
+                            format!("From: {} <{}>", m.sender_name, m.sender_email),
+                        )))
+                        .child(div().text_sm().child(selectable_plain(
+                            SharedString::from(format!("preview-snippet-{}", m.id)),
+                            m.snippet.clone(),
+                        ))),
                 )
                 .into_any_element()
         } else {
@@ -80,63 +96,47 @@ pub fn render_message_reader(
         BodyViewMode::Headers => 2,
     };
 
-    let body_element: AnyElement = match view.body_view_mode {
-        BodyViewMode::Rich => {
-            if let Some(html) = detail
-                .body_html_sanitized
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-            {
-                let view_id = SharedString::from(format!(
-                    "msg-html-{msg_id}-{}",
-                    detail.has_blocked_remote_images
-                ));
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .child(TextView::html(view_id, html.to_owned()).selectable(true))
-                    .into_any_element()
-            } else {
-                let text = detail
-                    .body_text
-                    .clone()
-                    .unwrap_or_else(|| detail.summary.snippet.clone());
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .text_sm()
-                    .line_height(relative(1.6))
-                    .child(text)
-                    .into_any_element()
-            }
-        }
-        BodyViewMode::Plain => {
-            let text = detail
-                .body_text
-                .clone()
-                .unwrap_or_else(|| detail.summary.snippet.clone());
-            div()
-                .w_full()
-                .min_w_0()
-                .text_sm()
-                .line_height(relative(1.6))
-                .child(text)
-                .into_any_element()
-        }
-        BodyViewMode::Headers => {
-            let text = detail
-                .raw_headers
-                .clone()
-                .unwrap_or_else(|| "Raw MIME headers not loaded yet.".into());
-            div()
-                .w_full()
-                .min_w_0()
-                .text_xs()
-                .line_height(relative(1.5))
-                .child(text)
-                .into_any_element()
-        }
+    let rich_html = detail
+        .body_html_sanitized
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .filter(|_| view.body_view_mode == BodyViewMode::Rich);
+    let body_element: AnyElement = if let Some(html) = rich_html {
+        let view_id = SharedString::from(format!(
+            "msg-html-{msg_id}-{}",
+            detail.has_blocked_remote_images
+        ));
+        div()
+            .w_full()
+            .min_w_0()
+            .child(TextView::html(view_id, html.to_owned()).selectable(true))
+            .into_any_element()
+    } else if view.body_view_mode == BodyViewMode::Headers {
+        let text = detail
+            .raw_headers
+            .as_deref()
+            .unwrap_or("Raw MIME headers not loaded yet.");
+        selectable_document(
+            &format!("msg-headers-{msg_id}"),
+            text,
+            rems(0.75),
+            window,
+            cx,
+        )
+    } else {
+        let text = detail
+            .body_text
+            .as_deref()
+            .unwrap_or(&detail.summary.snippet);
+        selectable_document(
+            &format!("msg-body-{msg_id}-{mode_idx}"),
+            text,
+            rems(0.875),
+            window,
+            cx,
+        )
     };
+    let can_copy_all = full_copy_text(detail, view.body_view_mode).is_some();
 
     let sender_display = if detail.summary.sender_name.is_empty() {
         detail.summary.sender_email.clone()
@@ -175,34 +175,79 @@ pub fn render_message_reader(
         .child(
             div()
                 .h_flex()
+                .flex_wrap()
                 .items_start()
                 .justify_between()
-                .gap_4()
+                .gap_3()
                 .min_w_0()
                 .child(
                     div()
                         .flex_1()
-                        .min_w_0()
+                        .min_w(px(260.))
                         .text_lg()
                         .font_semibold()
-                        .child(subject),
+                        .child(selectable_plain(
+                            SharedString::from(format!("msg-subject-{msg_id}")),
+                            subject,
+                        )),
                 )
                 .child(
-                    div().flex_shrink_0().child(
-                        TabBar::new("body-mode-tabs")
-                            .selected_index(mode_idx)
-                            .on_click(cx.listener(|this, idx: &usize, _, cx| {
-                                this.body_view_mode = match *idx {
-                                    1 => BodyViewMode::Plain,
-                                    2 => BodyViewMode::Headers,
-                                    _ => BodyViewMode::Rich,
-                                };
-                                cx.notify();
-                            }))
-                            .child(Tab::new().label("Rich"))
-                            .child(Tab::new().label("Plain"))
-                            .child(Tab::new().label("Headers")),
-                    ),
+                    div()
+                        .h_flex()
+                        .flex_wrap()
+                        .min_w_0()
+                        .gap_2()
+                        .child(
+                            Button::new("btn-reply")
+                                .small()
+                                .map(|b| if replying { b.secondary() } else { b.primary() })
+                                .label("Reply")
+                                .tooltip(primary_mod_label("Shift+R"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.start_reply(ReplyMode::Reply, window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("btn-reply-all")
+                                .small()
+                                .secondary()
+                                .label("Reply all")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.start_reply(ReplyMode::ReplyAll, window, cx);
+                                })),
+                        )
+                        .child(
+                            copy_button(
+                                "btn-copy-all",
+                                "Copy all",
+                                view.copy_feedback.is(Copied::Message(msg_id)),
+                            )
+                            .small()
+                            .ghost()
+                            .min_w(px(96.))
+                            .tooltip(primary_mod_label("Shift+C"))
+                            .disabled(!can_copy_all)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.copy_all_message(cx);
+                            })),
+                        )
+                        .child(
+                            TabBar::new("body-mode-tabs")
+                                .segmented()
+                                .small()
+                                .selected_index(mode_idx)
+                                .on_click(cx.listener(|this, idx: &usize, _, cx| {
+                                    this.body_view_mode = match *idx {
+                                        1 => BodyViewMode::Plain,
+                                        2 => BodyViewMode::Headers,
+                                        _ => BodyViewMode::Rich,
+                                    };
+                                    cx.notify();
+                                }))
+                                .child(Tab::new().label("Rich"))
+                                .child(Tab::new().label("Plain"))
+                                .child(Tab::new().label("Headers")),
+                        ),
                 ),
         )
         .child(
@@ -222,7 +267,7 @@ pub fn render_message_reader(
                         .bg(avatar_bg)
                         .text_xs()
                         .font_semibold()
-                        .text_color(accent_blue)
+                        .text_color(accent_text)
                         .child(initials),
                 )
                 .child(
@@ -238,29 +283,26 @@ pub fn render_message_reader(
                                 .justify_between()
                                 .gap_2()
                                 .min_w_0()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_sm()
-                                        .font_semibold()
-                                        .truncate()
-                                        .child(sender_display),
-                                )
+                                .child(div().flex_1().min_w_0().text_sm().font_semibold().child(
+                                    selectable_plain(
+                                        SharedString::from(format!("msg-sender-{msg_id}")),
+                                        sender_display,
+                                    ),
+                                ))
                                 .child(
                                     div().flex_shrink_0().text_xs().text_color(muted).child(
                                         format_relative_ts(Some(detail.summary.received_at)),
                                     ),
                                 ),
                         )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(muted)
-                                .truncate()
-                                .child(detail.summary.sender_email.clone()),
-                        )
-                        .child(div().text_xs().text_color(muted).truncate().child(to_line)),
+                        .child(div().text_xs().text_color(muted).child(selectable_plain(
+                            SharedString::from(format!("msg-email-{msg_id}")),
+                            detail.summary.sender_email.clone(),
+                        )))
+                        .child(div().text_xs().text_color(muted).child(selectable_plain(
+                            SharedString::from(format!("msg-recipients-{msg_id}")),
+                            to_line,
+                        ))),
                 ),
         );
 
@@ -271,15 +313,14 @@ pub fn render_message_reader(
         body_stack = body_stack.child(
             div()
                 .h_flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .px_4()
                 .py_3()
                 .gap_3()
                 .rounded_lg()
-                .bg(rgb(0xFFFBEB))
-                .border_1()
-                .border_color(rgb(0xFDE68A))
+                .bg(ui::color(code_tone.fill))
                 .child(
                     div()
                         .h_flex()
@@ -289,7 +330,7 @@ pub fn render_message_reader(
                             Icon::empty()
                                 .path("icons/shield-check.svg")
                                 .size_5()
-                                .text_color(rgb(0xD97706)),
+                                .text_color(ui::color(code_tone.text)),
                         )
                         .child(
                             div()
@@ -299,31 +340,33 @@ pub fn render_message_reader(
                                     div()
                                         .text_xs()
                                         .font_semibold()
-                                        .text_color(rgb(0xB45309))
+                                        .text_color(ui::color(code_tone.text))
                                         .child("VERIFICATION CODE"),
                                 )
                                 .child(
                                     div()
                                         .text_2xl()
                                         .font_bold()
-                                        .text_color(rgb(0x111827))
+                                        .font_family(mono)
+                                        .text_color(ui::color(code_tone.text))
                                         .child(otp.clone()),
                                 ),
                         ),
                 )
                 .child(
-                    Button::new("btn-copy-otp")
-                        .primary()
-                        .small()
-                        .icon(Icon::empty().path("icons/copy.svg"))
-                        .label("Copy Code")
-                        .on_click(cx.listener(move |_, _, window, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(otp_copy.clone()));
-                            window.push_notification(
-                                Notification::success("OTP code copied to clipboard"),
-                                cx,
-                            );
-                        })),
+                    copy_button(
+                        "btn-copy-otp",
+                        "Copy Code",
+                        view.copy_feedback.is(Copied::Otp(msg_id)),
+                    )
+                    .secondary()
+                    .small()
+                    .min_w(px(112.))
+                    .flex_shrink_0()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(otp_copy.clone()));
+                        this.flash_copied(Copied::Otp(msg_id), cx);
+                    })),
                 ),
         );
     }
@@ -344,8 +387,8 @@ pub fn render_message_reader(
                 .child("Remote images and scripts are blocked by default for privacy.")
                 .child(
                     Button::new("btn-load-remote-imgs")
-                        .xsmall()
-                        .outline()
+                        .small()
+                        .secondary()
                         .label("Load Images")
                         .on_click(cx.listener(move |this, _, _, _| {
                             this.backend.trigger_load_message_body(msg_id, true);
@@ -368,8 +411,6 @@ pub fn render_message_reader(
                     .py_1()
                     .rounded_md()
                     .bg(secondary)
-                    .border_1()
-                    .border_color(border)
                     .text_xs()
                     .child(
                         Icon::empty()
@@ -402,8 +443,10 @@ pub fn render_message_reader(
         );
     }
 
-    div()
-        .size_full()
+    let message = div()
+        .flex_1()
+        .min_h_0()
+        .w_full()
         .overflow_y_scrollbar()
         .child(
             div()
@@ -412,7 +455,13 @@ pub fn render_message_reader(
                 .min_w_0()
                 .child(header_section)
                 .child(body_stack),
-        )
+        );
+    div()
+        .v_flex()
+        .size_full()
+        .min_h_0()
+        .child(message)
+        .children(render_compose(view, window.viewport_size().height, cx))
         .into_any_element()
 }
 

@@ -76,6 +76,19 @@ pub trait MailBackend: Send + Sync {
         email: &str,
     ) -> Result<Vec<RemoteFolder>, MailError>;
 
+    /// The Junk folder among `folders`, or `None` when the account has none.
+    async fn find_junk_folder(
+        &self,
+        _access_token: &SecretString,
+        _email: &str,
+        folders: &[RemoteFolder],
+    ) -> Result<Option<RemoteFolder>, MailError> {
+        Ok(folders
+            .iter()
+            .find(|f| f.well_known_role.as_deref() == Some("junk"))
+            .cloned())
+    }
+
     async fn fetch_messages(
         &self,
         access_token: &SecretString,
@@ -92,6 +105,17 @@ pub trait MailBackend: Send + Sync {
         message_remote_id: &str,
         max_bytes: usize,
     ) -> Result<Vec<u8>, MailError>;
+
+    /// The id this backend needs for a message stored under another protocol's
+    /// id, or `None` when the stored id can be used as it is.
+    async fn resolve_remote_id(
+        &self,
+        _access_token: &SecretString,
+        _stored_id: &str,
+        _internet_message_id: &str,
+    ) -> Result<Option<String>, MailError> {
+        Ok(None)
+    }
 
     async fn search_server(
         &self,

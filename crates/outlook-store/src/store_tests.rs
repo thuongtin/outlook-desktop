@@ -46,6 +46,7 @@ fn import_skip_protects_rotated_token_and_replace_updates_it() {
             access_token: &SecretString::new(access_tok),
             access_expires_at: 9_000_000,
             scope: "Mail.ReadWrite",
+            client_id: None,
             detected_protocol: Some(ProtocolKind::Graph),
             now_ms: 2000,
         })

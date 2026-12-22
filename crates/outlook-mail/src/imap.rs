@@ -232,10 +232,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ImapClient<S> {
     pub async fn list_folders(&mut self) -> Result<Vec<RemoteFolder>, MailError> {
         let resp = self.command("LIST \"\" \"*\"").await?;
         let mut folders = Vec::new();
+        let mut flagged_junk = Vec::new();
         for raw in resp.untagged {
             let line = String::from_utf8_lossy(&raw);
             if let Some(name) = parse_list_mailbox_name(&line) {
-                let role = infer_imap_role(&name);
+                let role = if has_junk_attribute(&line) {
+                    flagged_junk.push(name.clone());
+                    Some("junk".into())
+                } else {
+                    infer_imap_role(&name)
+                };
                 folders.push(RemoteFolder {
                     remote_id: name.clone(),
                     display_name: name,
@@ -245,6 +251,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ImapClient<S> {
                     imap_uidvalidity: None,
                     imap_last_uid: None,
                 });
+            }
+        }
+        // The server's own flag wins over a user folder that is merely named like Junk.
+        if !flagged_junk.is_empty() {
+            for folder in &mut folders {
+                if folder.well_known_role.as_deref() == Some("junk")
+                    && !flagged_junk.contains(&folder.remote_id)
+                {
+                    folder.well_known_role = None;
+                }
             }
         }
         if folders.is_empty() {
@@ -574,6 +590,18 @@ fn parse_list_mailbox_name(line: &str) -> Option<String> {
     if name.is_empty() { None } else { Some(name) }
 }
 
+/// RFC 6154 special-use flag, which also identifies a localized Junk folder.
+fn has_junk_attribute(list_line: &str) -> bool {
+    list_line
+        .split_once('(')
+        .and_then(|(_, rest)| rest.split_once(')'))
+        .is_some_and(|(flags, _)| {
+            flags
+                .split_whitespace()
+                .any(|flag| flag.eq_ignore_ascii_case("\\Junk"))
+        })
+}
+
 fn infer_imap_role(name: &str) -> Option<String> {
     match name.trim().to_ascii_lowercase().as_str() {
         "inbox" => Some("inbox".into()),
@@ -601,7 +629,7 @@ fn parse_search_uids(untagged: &[Vec<u8>]) -> Vec<u32> {
     uids
 }
 
-fn parse_imap_remote_id(remote_id: &str) -> Option<(Option<u32>, u32)> {
+pub(crate) fn parse_imap_remote_id(remote_id: &str) -> Option<(Option<u32>, u32)> {
     // Supports `{folder}:{uidvalidity}:{uid}` (current) as well as legacy `{uidvalidity}:{uid}` or `{uid}`.
     let mut rev = remote_id.rsplit(':');
     let uid = rev.next()?.parse::<u32>().ok()?;

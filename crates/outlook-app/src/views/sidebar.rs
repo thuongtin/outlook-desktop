@@ -6,19 +6,34 @@ use outlook_core::AccountStatus;
 use crate::keybindings::primary_mod_label;
 use crate::palette::PaletteMode;
 use crate::state::{NavTab, OutlookAppView};
+use crate::ui;
 
 pub fn render_sidebar(view: &OutlookAppView, cx: &mut Context<OutlookAppView>) -> AnyElement {
     let theme = cx.theme();
-    let sidebar_bg = theme.secondary;
+    let sidebar_bg = theme.sidebar;
     let border = theme.border;
     let fg = theme.foreground;
     let muted = theme.muted_foreground;
     let card_bg = theme.background;
+    let hover_bg = theme.muted;
 
-    let accent = rgb(0x0A66C2);
-    let accent_soft = hsla(211.0 / 360.0, 0.85, 0.50, 0.13);
-    let hover_bg = hsla(0.0, 0.0, 0.5, 0.08);
-    let pill_muted_bg = hsla(0.0, 0.0, 0.5, 0.12);
+    let p = ui::palette(cx);
+    let accent = ui::color(p.accent);
+    let accent_text = ui::color(p.accent_text);
+    let accent_soft = ui::color(p.selected);
+    let ok_color = ui::color(p.ok.text);
+    let unread_fill = ui::color(p.accent);
+    let pill_fill = ui::color(p.control);
+    let dot = |st: AccountStatus| ui::color(ui::status_tone(st, cx).text);
+    let dots = [
+        dot(AccountStatus::Ok),
+        dot(AccountStatus::NotLoggedIn),
+        dot(AccountStatus::LoggingIn),
+        dot(AccountStatus::TokenExpired),
+        dot(AccountStatus::LockedNeedsVerification),
+        dot(AccountStatus::RateLimited),
+        dot(AccountStatus::Error),
+    ];
 
     let total_accounts = view.accounts.len();
     let total_unread: u32 = view.accounts.iter().map(|a| a.unread_count).sum();
@@ -31,8 +46,8 @@ pub fn render_sidebar(view: &OutlookAppView, cx: &mut Context<OutlookAppView>) -
                     badge_count: Option<usize>,
                     tab: NavTab| {
         let active = view.active_tab == tab;
-        let text_col = if active { accent.into() } else { fg };
-        let icon_col = if active { accent.into() } else { muted };
+        let text_col = if active { accent_text } else { fg };
+        let icon_col = if active { accent_text } else { muted };
 
         let mut row = div()
             .id(id)
@@ -75,10 +90,11 @@ pub fn render_sidebar(view: &OutlookAppView, cx: &mut Context<OutlookAppView>) -
         }
 
         if let Some(n) = badge_count.filter(|&n| n > 0) {
-            let (p_bg, p_fg): (Hsla, Hsla) = if active {
-                (accent.into(), rgb(0xFFFFFF).into())
+            // Only unread mail earns the accent fill.
+            let (p_bg, p_fg): (Hsla, Hsla) = if tab == NavTab::Mailbox {
+                (unread_fill, ui::color(0xFFFFFF))
             } else {
-                (pill_muted_bg, muted)
+                (pill_fill, muted)
             };
             row = row.child(
                 div()
@@ -96,7 +112,7 @@ pub fn render_sidebar(view: &OutlookAppView, cx: &mut Context<OutlookAppView>) -
         row
     };
 
-    let health_row = |label: &'static str, dot_color: Rgba, count: usize, status: AccountStatus| {
+    let health_row = |label: &'static str, dot_color: Hsla, count: usize, status: AccountStatus| {
         div()
             .id(SharedString::from(format!("health-{}", status.as_str())))
             .h_flex()
@@ -167,7 +183,7 @@ pub fn render_sidebar(view: &OutlookAppView, cx: &mut Context<OutlookAppView>) -
                                     Icon::empty()
                                         .path("icons/mail.svg")
                                         .size(px(13.))
-                                        .text_color(rgb(0xFFFFFF)),
+                                        .text_color(ui::color(0xFFFFFF)),
                                 ),
                         )
                         .child(div().text_sm().font_semibold().child("Outlook Desktop")),
@@ -196,6 +212,13 @@ pub fn render_sidebar(view: &OutlookAppView, cx: &mut Context<OutlookAppView>) -
                             "Search",
                             None,
                             NavTab::Search,
+                        ))
+                        .child(nav_item(
+                            "nav-rules",
+                            "icons/bell.svg",
+                            "Rules",
+                            None,
+                            NavTab::Rules,
                         ))
                         .child(nav_item(
                             "nav-settings",
@@ -253,43 +276,43 @@ pub fn render_sidebar(view: &OutlookAppView, cx: &mut Context<OutlookAppView>) -
                         )
                         .child(health_row(
                             "OK",
-                            rgb(0x16A34A),
+                            dots[0],
                             count_status(AccountStatus::Ok),
                             AccountStatus::Ok,
                         ))
                         .child(health_row(
                             "Not logged in",
-                            rgb(0x6B7280),
+                            dots[1],
                             count_status(AccountStatus::NotLoggedIn),
                             AccountStatus::NotLoggedIn,
                         ))
                         .child(health_row(
                             "Logging in",
-                            rgb(0x2563EB),
+                            dots[2],
                             count_status(AccountStatus::LoggingIn),
                             AccountStatus::LoggingIn,
                         ))
                         .child(health_row(
                             "Token expired",
-                            rgb(0xD97706),
+                            dots[3],
                             count_status(AccountStatus::TokenExpired),
                             AccountStatus::TokenExpired,
                         ))
                         .child(health_row(
                             "Locked / Verify",
-                            rgb(0xDC2626),
+                            dots[4],
                             count_status(AccountStatus::LockedNeedsVerification),
                             AccountStatus::LockedNeedsVerification,
                         ))
                         .child(health_row(
                             "Rate limited",
-                            rgb(0x7C3AED),
+                            dots[5],
                             count_status(AccountStatus::RateLimited),
                             AccountStatus::RateLimited,
                         ))
                         .child(health_row(
                             "Error",
-                            rgb(0xEF4444),
+                            dots[6],
                             count_status(AccountStatus::Error),
                             AccountStatus::Error,
                         )),
@@ -299,10 +322,8 @@ pub fn render_sidebar(view: &OutlookAppView, cx: &mut Context<OutlookAppView>) -
                     div()
                         .v_flex()
                         .p_2()
-                        .rounded_md()
+                        .rounded_lg()
                         .bg(card_bg)
-                        .border_1()
-                        .border_color(border)
                         .gap_1()
                         .child(div().text_xs().font_semibold().child("SCHEDULER"))
                         .child(div().text_xs().text_color(muted).child(
@@ -335,15 +356,13 @@ pub fn render_sidebar(view: &OutlookAppView, cx: &mut Context<OutlookAppView>) -
                         .items_center()
                         .gap_2()
                         .p_2()
-                        .rounded_md()
+                        .rounded_lg()
                         .bg(card_bg)
-                        .border_1()
-                        .border_color(border)
                         .child(
                             Icon::empty()
                                 .path("icons/shield-check.svg")
                                 .size_4()
-                                .text_color(rgb(0x16A34A)),
+                                .text_color(ok_color),
                         )
                         .child(
                             div()

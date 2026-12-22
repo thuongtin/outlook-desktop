@@ -12,7 +12,7 @@ use outlook_mail::{
 use outlook_store::{NewStoredMessage, Store, UpdateMessageBodyInput, UpsertFolderInput};
 use rand::Rng;
 
-type StoredNotice = (Option<String>, NewMessageNotice);
+pub(crate) type StoredNotice = (Option<String>, NewMessageNotice);
 
 #[derive(Clone)]
 pub struct SyncBackends {
@@ -133,7 +133,7 @@ impl AccountSyncEngine {
             .await;
 
         match res {
-            Ok(((folders, inbox, messages), _tok)) => {
+            Ok(((folders, inbox, messages), tok)) => {
                 let mut inbox_folder_id = None;
                 for f in &folders {
                     let fid = match self.store.upsert_folder(
@@ -257,6 +257,11 @@ impl AccountSyncEngine {
                         error_message: Some(e.to_string()),
                     };
                 }
+                // Junk only feeds its folder list and the rules, so it cannot fail the check.
+                let status = match self.sync_junk(&account, &tok, &folders, top, now_ms).await {
+                    Ok(()) => AccountStatus::Ok,
+                    Err(failure) => self.record_junk_error(account_id, failure, now_ms),
+                };
                 CheckSummary {
                     account_id,
                     email,
@@ -265,7 +270,7 @@ impl AccountSyncEngine {
                     new_messages,
                     new_otp_codes: new_otps,
                     new_message_notices: notices,
-                    status: AccountStatus::Ok,
+                    status,
                     error_code: None,
                     error_message: None,
                 }
@@ -342,6 +347,49 @@ impl AccountSyncEngine {
         Ok(new_messages)
     }
 
+    /// Downloads a stored message's MIME, first translating an id saved by another protocol.
+    pub async fn fetch_message_mime(
+        &self,
+        detail: &MessageDetail,
+        now_ms: i64,
+    ) -> Result<Vec<u8>, String> {
+        let account_id = detail.summary.account_id;
+        let email = detail.summary.account_email.clone();
+        let remote_id = detail.summary.remote_id.clone();
+        let folder_remote = self
+            .store
+            .list_folders(account_id)
+            .ok()
+            .and_then(|fs| {
+                fs.into_iter()
+                    .find(|f| f.id == detail.summary.folder_id)
+                    .map(|f| f.remote_id)
+            })
+            .unwrap_or_else(|| "INBOX".into());
+
+        let internet_id = detail.summary.internet_message_id.clone();
+        let backends = self.backends.clone();
+        let (raw, _tok) = self
+            .call_with_token_retry(account_id, now_ms, move |tok| {
+                let b = backends.for_protocol(tok.protocol).clone();
+                let em = email.clone();
+                let fr = folder_remote.clone();
+                let stored = remote_id.clone();
+                let internet_id = internet_id.clone();
+                async move {
+                    let mid = b
+                        .resolve_remote_id(&tok.access_token, &stored, &internet_id)
+                        .await?
+                        .unwrap_or(stored);
+                    b.fetch_raw_mime(&tok.access_token, &em, &fr, &mid, MAX_RAW_MIME_BYTES)
+                        .await
+                }
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(raw)
+    }
+
     /// Lazily fetches and caches a message's full MIME body, sanitized HTML, and attachments.
     pub async fn load_message_body(
         &self,
@@ -359,34 +407,7 @@ impl AccountSyncEngine {
             return Ok(detail);
         }
 
-        let account_id = detail.summary.account_id;
-        let email = detail.summary.account_email.clone();
-        let remote_id = detail.summary.remote_id.clone();
-        let folder_remote = self
-            .store
-            .list_folders(account_id)
-            .ok()
-            .and_then(|fs| {
-                fs.into_iter()
-                    .find(|f| f.id == detail.summary.folder_id)
-                    .map(|f| f.remote_id)
-            })
-            .unwrap_or_else(|| "INBOX".into());
-
-        let backends = self.backends.clone();
-        let (raw, _tok) = self
-            .call_with_token_retry(account_id, now_ms, move |tok| {
-                let b = backends.for_protocol(tok.protocol).clone();
-                let em = email.clone();
-                let fr = folder_remote.clone();
-                let mid = remote_id.clone();
-                async move {
-                    b.fetch_raw_mime(&tok.access_token, &em, &fr, &mid, MAX_RAW_MIME_BYTES)
-                        .await
-                }
-            })
-            .await
-            .map_err(|e| e.to_string())?;
+        let raw = self.fetch_message_mime(&detail, now_ms).await?;
 
         let parsed = parse_raw_mime(&raw, allow_remote_images);
         self.store
@@ -507,7 +528,7 @@ impl AccountSyncEngine {
 
     /// Returns `Ok(Some(notice))` when a newly inserted message was stored,
     /// `Ok(None)` if already seen, or `Err` on storage failure.
-    fn store_remote_meta(
+    pub(crate) fn store_remote_meta(
         &self,
         account_id: i64,
         folder_id: i64,

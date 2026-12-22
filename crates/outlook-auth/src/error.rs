@@ -120,26 +120,52 @@ pub fn clean_oauth_description(raw: Option<&str>, fallback: &str) -> String {
     sanitize_error_message(first_line, 240)
 }
 
-/// Detects whether a refreshed access token targets Microsoft Graph or Exchange IMAP XOAUTH2
-/// by inspecting the returned `scope` string first, then falling back to the JWT `aud` claim.
+/// Detects whether an access token targets Microsoft Graph or Exchange IMAP XOAUTH2.
+/// The JWT `aud` claim wins when present. Otherwise the returned `scope` string decides only if it
+/// names a single side: it can list permissions of both resources, and then the answer is `None`
+/// so the caller keeps the protocol it asked for.
 pub fn detect_protocol_from_token(scope: &str, access_token: &str) -> Option<ProtocolKind> {
-    let scope_lc = scope.to_ascii_lowercase();
-    if scope_lc.contains("imap.accessasuser.all") || scope_lc.contains("outlook.office.com") {
-        return Some(ProtocolKind::Imap);
+    if let Some(protocol) = protocol_from_jwt_aud(access_token) {
+        return Some(protocol);
     }
-    if scope_lc.contains("mail.read")
-        || scope_lc.contains("mailboxfolder")
-        || scope_lc.contains("graph.microsoft.com")
-    {
-        return Some(ProtocolKind::Graph);
+    let (mut graph, mut imap) = (false, false);
+    for name in scope.split_whitespace() {
+        match protocol_from_scope_name(&name.to_ascii_lowercase()) {
+            Some(ProtocolKind::Graph) => graph = true,
+            Some(ProtocolKind::Imap) => imap = true,
+            _ => {}
+        }
     }
+    match (graph, imap) {
+        (true, false) => Some(ProtocolKind::Graph),
+        (false, true) => Some(ProtocolKind::Imap),
+        _ => None,
+    }
+}
 
-    // Fallback: inspect unverified JWT payload `aud` claim (header.payload.sig).
+/// Classifies one lowercased scope name. A resource prefix decides before the permission name.
+fn protocol_from_scope_name(name: &str) -> Option<ProtocolKind> {
+    if name.contains("graph.microsoft.com") {
+        Some(ProtocolKind::Graph)
+    } else if name.contains("outlook.office")
+        || name.contains("imap.accessasuser")
+        || name.contains("pop.accessasuser")
+    {
+        Some(ProtocolKind::Imap)
+    } else if name.starts_with("mail.read") || name.starts_with("mailboxfolder") {
+        Some(ProtocolKind::Graph)
+    } else {
+        None
+    }
+}
+
+/// Reads the unverified JWT payload `aud` claim (header.payload.sig).
+fn protocol_from_jwt_aud(access_token: &str) -> Option<ProtocolKind> {
     let payload_b64 = access_token.split('.').nth(1)?;
     let bytes = URL_SAFE_NO_PAD.decode(payload_b64).ok()?;
     let json: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
     let aud = json.get("aud")?.as_str()?.to_ascii_lowercase();
-    if aud.contains("outlook.office") || aud == "https://outlook.office365.com" {
+    if aud.contains("outlook.office") {
         Some(ProtocolKind::Imap)
     } else if aud.contains("graph.microsoft.com") || aud == "00000003-0000-0000-c000-000000000000" {
         Some(ProtocolKind::Graph)
@@ -231,6 +257,28 @@ mod tests {
         assert_eq!(
             extract_jwt_emails(&fake_jwt),
             vec!["alice@outlook.com".to_owned()]
+        );
+    }
+
+    #[test]
+    fn mixed_scope_is_ambiguous_in_any_order_unless_aud_decides() {
+        let graph = "https://graph.microsoft.com/Mail.ReadWrite";
+        let imap = "https://outlook.office.com/IMAP.AccessAsUser.All";
+        for scope in [format!("{graph} {imap}"), format!("{imap} {graph}")] {
+            assert_eq!(detect_protocol_from_token(&scope, "opaque"), None);
+            let payload = URL_SAFE_NO_PAD.encode(r#"{"aud":"https://outlook.office.com"}"#);
+            assert_eq!(
+                detect_protocol_from_token(&scope, &format!("e30.{payload}.sig")),
+                Some(ProtocolKind::Imap)
+            );
+        }
+        assert_eq!(
+            detect_protocol_from_token("Mail.ReadWrite IMAP.AccessAsUser.All", "opaque"),
+            None
+        );
+        assert_eq!(
+            detect_protocol_from_token(&format!("{imap} offline_access User.Read"), "opaque"),
+            Some(ProtocolKind::Imap)
         );
     }
 }

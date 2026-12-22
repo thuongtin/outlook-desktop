@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use outlook_auth::{AuthError, TokenBundle, extract_jwt_emails};
+use outlook_core::secret::sanitize_error_message;
 use outlook_core::{
     AccountEvent, AccountStateSnapshot, AccountStatus, ProtocolKind, SecretString, apply_transition,
 };
@@ -120,6 +121,8 @@ pub struct LoginFinalizeCtx<'a> {
     pub email: &'a str,
     pub current_logging_in: &'a AccountStateSnapshot,
     pub requested_protocol: ProtocolKind,
+    /// Client id to store with the tokens; `None` keeps the account's own.
+    pub persist_client_id: Option<&'a str>,
 }
 
 pub async fn finish_interactive_login(
@@ -135,6 +138,7 @@ pub async fn finish_interactive_login(
     let email = ctx.email;
     let current_logging_in = ctx.current_logging_in;
     let requested_protocol = ctx.requested_protocol;
+    let persist_client_id = ctx.persist_client_id;
     let now = now_epoch_ms();
 
     if !registry.is_active(account_id, generation) {
@@ -171,7 +175,12 @@ pub async fn finish_interactive_login(
                 }
                 return;
             };
-            let proto = bundle.detected_protocol.unwrap_or(requested_protocol);
+            // The sign-in asked Microsoft for one protocol's scopes, so verify and store that one.
+            // The granted `scope` string can also list the other resource's permissions.
+            let proto = match requested_protocol {
+                ProtocolKind::Imap => ProtocolKind::Imap,
+                ProtocolKind::Graph | ProtocolKind::Auto => ProtocolKind::Graph,
+            };
 
             // Verify authenticated mailbox identity while observing cancellation so a user
             // cancelling or signing out during identity verification aborts before commit.
@@ -188,6 +197,15 @@ pub async fn finish_interactive_login(
             };
 
             if let Err((code, msg)) = verify_res {
+                // Scope names only: never log tokens, codes or passwords.
+                tracing::warn!(
+                    account_id,
+                    requested = requested_protocol.as_str(),
+                    detected = bundle.detected_protocol.map_or("unknown", ProtocolKind::as_str),
+                    scopes = %sanitize_error_message(&bundle.scope, 600),
+                    %code,
+                    "sign-in identity verification failed"
+                );
                 let committed = registry.finish_if_active(account_id, generation, || {
                     let t = apply_transition(
                         current_logging_in,
@@ -238,6 +256,7 @@ pub async fn finish_interactive_login(
                         access_expires_at: expires_at,
                         scope: &bundle.scope,
                         detected_protocol: Some(proto),
+                        client_id: persist_client_id,
                         now_ms: commit_now,
                     })
                     .is_ok()
@@ -362,18 +381,24 @@ async fn verify_login_identity(
                 .for_protocol(proto)
                 .whoami_emails(access_token)
                 .await;
-            if let Ok(found) = &whoami_res {
-                candidates.extend(found.iter().cloned());
-            }
+            let graph_error = match whoami_res {
+                Ok(found) => {
+                    candidates.extend(found);
+                    None
+                }
+                Err(err) => Some(err),
+            };
             for e in &jwt_emails {
                 if !candidates.contains(e) {
                     candidates.push(e.clone());
                 }
             }
-            if candidates.iter().any(|c| c == expected) {
+            let matches_expected = candidates.iter().any(|c| c == expected);
+            // A matching claim alone does not prove Graph can open the mailbox.
+            if matches_expected && graph_error.is_none() {
                 return Ok(());
             }
-            if let Some(actual) = candidates.first() {
+            if !matches_expected && let Some(actual) = candidates.first() {
                 return Err((
                     "identity_mismatch".into(),
                     format!(
@@ -381,10 +406,7 @@ async fn verify_login_identity(
                     ),
                 ));
             }
-            let detail = whoami_res
-                .err()
-                .map(|e| format!(" ({e})"))
-                .unwrap_or_default();
+            let detail = graph_error.map(|e| format!(" ({e})")).unwrap_or_default();
             Err((
                 "identity_verification_failed".into(),
                 format!("Could not verify signed-in mailbox identity for {expected}{detail}."),
@@ -405,10 +427,12 @@ async fn verify_login_identity(
             }
             match backends.imap.list_folders(access_token, expected).await {
                 Ok(_) => Ok(()),
-                Err(outlook_mail::MailError::Unauthorized(_)) => Err((
-                    "identity_mismatch".into(),
+                // A rejection alone does not tell us which mailbox the token belongs to.
+                Err(outlook_mail::MailError::Unauthorized(reason)) => Err((
+                    "imap_access_rejected".into(),
                     format!(
-                        "IMAP XOAUTH2 rejected {expected} for this token. Please sign in to the matching account."
+                        "IMAP refused the sign-in for {expected}. Check that IMAP is on (Outlook.com: Settings > Mail > Forwarding and IMAP) and that you signed in to this account. Server: {}",
+                        sanitize_error_message(&reason, 120)
                     ),
                 )),
                 Err(err) => Err((
@@ -421,6 +445,10 @@ async fn verify_login_identity(
 }
 
 #[cfg(test)]
+#[path = "bridge_login_protocol_tests.rs"]
+mod protocol_tests;
+
+#[cfg(test)]
 mod tests {
     use std::time::Duration;
 
@@ -431,10 +459,10 @@ mod tests {
 
     use super::*;
 
-    struct IdentityMockBackend {
-        whoami: Result<Vec<String>, String>,
-        imap_folders_ok: bool,
-        delay_ms: u64,
+    pub(super) struct IdentityMockBackend {
+        pub(super) whoami: Result<Vec<String>, String>,
+        pub(super) imap_folders_ok: bool,
+        pub(super) delay_ms: u64,
     }
 
     #[async_trait]
@@ -499,7 +527,7 @@ mod tests {
         }
     }
 
-    fn make_logging_in_store(email: &str) -> (Store, i64, AccountStateSnapshot) {
+    pub(super) fn make_logging_in_store(email: &str) -> (Store, i64, AccountStateSnapshot) {
         let crypto = VaultCrypto::from_provider(&InMemoryKeyProvider::from_bytes([7u8; 32]))
             .expect("crypto");
         let store = Store::open_in_memory(crypto).expect("store");
@@ -561,6 +589,7 @@ mod tests {
                 email: "alice@outlook.com",
                 current_logging_in: &logging_in,
                 requested_protocol: ProtocolKind::Graph,
+                persist_client_id: None,
             },
             Ok(bundle),
         )
@@ -581,7 +610,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn finish_interactive_login_rejects_unverifiable_imap_xoauth2_mismatch() {
+    async fn finish_interactive_login_rejects_unverifiable_imap_xoauth2_login() {
         let (store, id, logging_in) = make_logging_in_store("alice@outlook.com");
         let backends = outlook_scheduler::SyncBackends {
             graph: Arc::new(IdentityMockBackend {
@@ -620,6 +649,7 @@ mod tests {
                 email: "alice@outlook.com",
                 current_logging_in: &logging_in,
                 requested_protocol: ProtocolKind::Imap,
+                persist_client_id: None,
             },
             Ok(bundle),
         )
@@ -627,7 +657,10 @@ mod tests {
 
         let acct = store.get_account(id).unwrap().unwrap();
         assert!(!acct.has_refresh_token);
-        assert_eq!(acct.last_error_code.as_deref(), Some("identity_mismatch"));
+        assert_eq!(
+            acct.last_error_code.as_deref(),
+            Some("imap_access_rejected")
+        );
     }
 
     #[tokio::test]
@@ -673,6 +706,7 @@ mod tests {
                     email: "alice@outlook.com",
                     current_logging_in: &logging_in,
                     requested_protocol: ProtocolKind::Graph,
+                    persist_client_id: None,
                 },
                 Ok(bundle),
             )
@@ -723,6 +757,7 @@ mod tests {
                 email: "alice@outlook.com",
                 current_logging_in: &logging_in,
                 requested_protocol: ProtocolKind::Graph,
+                persist_client_id: None,
             },
             Err(AuthError::Cancelled),
         )
@@ -755,6 +790,7 @@ mod tests {
                 email: "alice@outlook.com",
                 current_logging_in: &logging_in,
                 requested_protocol: ProtocolKind::Graph,
+                persist_client_id: None,
             },
             Ok(bundle),
         )
@@ -822,6 +858,7 @@ mod tests {
                 email: "alice@outlook.com",
                 current_logging_in: &logging_in,
                 requested_protocol: ProtocolKind::Graph,
+                persist_client_id: None,
             },
             Ok(bundle),
         )
@@ -830,5 +867,86 @@ mod tests {
         let acct = store.get_account(id).unwrap().unwrap();
         assert_eq!(acct.status, AccountStatus::Ok);
         assert!(acct.has_refresh_token);
+    }
+
+    const OTHER_CLIENT: &str = "11111111-2222-3333-4444-555555555555";
+
+    /// Signs `alice` in as `whoami`, asking to persist `persist`; returns the account after.
+    async fn sign_in_as(whoami: &str, persist: Option<&str>) -> outlook_core::Account {
+        let (store, id, logging_in) = make_logging_in_store("alice@outlook.com");
+        store
+            .save_rotated_tokens(&outlook_store::RotateTokensInput {
+                account_id: id,
+                email: "alice@outlook.com",
+                refresh_token: &SecretString::new("old-refresh"),
+                access_token: &SecretString::new("old-access"),
+                access_expires_at: 2_000,
+                scope: "Mail.Read",
+                detected_protocol: Some(ProtocolKind::Graph),
+                client_id: Some(OTHER_CLIENT),
+                now_ms: 1_600,
+            })
+            .unwrap();
+        let backend = || {
+            Arc::new(IdentityMockBackend {
+                whoami: Ok(vec![whoami.into()]),
+                imap_folders_ok: true,
+                delay_ms: 0,
+            })
+        };
+        let backends = outlook_scheduler::SyncBackends {
+            graph: backend(),
+            imap: backend(),
+        };
+        let registry = ActiveLoginRegistry::default();
+        let (generation, _phase_rx, mut cancel_rx) = registry.start(id);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        finish_interactive_login(
+            &mut LoginFinalizeCtx {
+                store: &store,
+                backends: &backends,
+                tx: &tx,
+                registry: &registry,
+                generation,
+                cancel_rx: &mut cancel_rx,
+                account_id: id,
+                email: "alice@outlook.com",
+                current_logging_in: &logging_in,
+                requested_protocol: ProtocolKind::Graph,
+                persist_client_id: persist,
+            },
+            Ok(TokenBundle {
+                access_token: SecretString::new("new-access"),
+                refresh_token: Some(SecretString::new("new-refresh")),
+                expires_in_secs: 3600,
+                scope: "Mail.ReadWrite Mail.Send".into(),
+                detected_protocol: Some(ProtocolKind::Graph),
+            }),
+        )
+        .await;
+        store.get_account(id).unwrap().unwrap()
+    }
+
+    #[tokio::test]
+    async fn signing_in_with_the_default_client_saves_client_and_token_together() {
+        let default = outlook_core::THUNDERBIRD_CLIENT_ID;
+        let account = sign_in_as("alice@outlook.com", Some(default)).await;
+        assert_eq!(account.client_id, default);
+        assert!(account.granted_scope.contains("Mail.Send"));
+    }
+
+    #[tokio::test]
+    async fn keeping_the_current_client_leaves_it_unchanged() {
+        let account = sign_in_as("alice@outlook.com", None).await;
+        assert_eq!(account.client_id, OTHER_CLIENT);
+        assert!(account.granted_scope.contains("Mail.Send"));
+    }
+
+    #[tokio::test]
+    async fn signing_in_to_the_wrong_mailbox_changes_nothing() {
+        let default = outlook_core::THUNDERBIRD_CLIENT_ID;
+        let account = sign_in_as("mallory@example.com", Some(default)).await;
+        assert_eq!(account.client_id, OTHER_CLIENT);
+        assert_eq!(account.granted_scope, "Mail.Read");
     }
 }

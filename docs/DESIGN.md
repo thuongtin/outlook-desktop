@@ -1,7 +1,7 @@
 # Outlook Desktop (GPUI + gpui-kit) Design Document
 
 Date: 2026-12-21
-Status: Implemented (v0.2.0)
+Status: Implemented. This document covers the design up to v0.2.x; for replies, alert rules, Telegram and MCP added in v0.3.0, see the README.
 Target Platform: macOS (Apple Silicon arm64, native desktop binary)
 Location: Standalone Cargo workspace
 
@@ -60,10 +60,11 @@ Verified directly from Mozilla Thunderbird `comm-central` source (`mailnews/base
 **Critical Worker Findings Preserved in Desktop**:
 1. **Never send `scope` on `grant_type=refresh_token`** when refreshing an existing token (learned from `docs/outlook-telegram-bot.md` Section 5 and `src/outlook-api.ts`): sending a narrower or mismatched scope like `User.Read Mail.Read offline_access` caused `invalid_grant` / `AADSTS70000` across all 10 live Hotmail/Outlook accounts. Omitting `scope` preserves the exact grant bound to the refresh token.
 2. **Rotating refresh tokens**: Microsoft normally returns a new `refresh_token` on every refresh and may invalidate the previous one. Every refresh must run under a per-account lock and atomically persist the new encrypted `(refresh_token, access_token, expires_at, scope)` tuple before releasing the lock.
-3. **Protocol auto-detection from token scope**: Microsoft Entra ID v2.0 issues access tokens for one resource per token (`graph.microsoft.com` OR `outlook.office.com`). After refreshing an imported token (without `scope`), we inspect the returned `scope` string (and JWT `aud` fallback):
-   - Contains `Mail.Read` / `Mail.ReadWrite` or `graph.microsoft.com` -> route account to **Microsoft Graph** backend.
-   - Contains `IMAP.AccessAsUser.All` or `outlook.office.com` -> route account to **IMAP XOAUTH2** backend.
-   - For new interactive logins (accounts imported without a token), default to **Graph** (faster JSON metadata, `$search`, raw MIME `/$value`, parity with the Worker), with a settings option to choose **IMAP XOAUTH2** if preferred.
+3. **Protocol auto-detection from token scope**: Microsoft Entra ID v2.0 issues access tokens for one resource per token (`graph.microsoft.com` OR `outlook.office.com`). After refreshing an imported token (without `scope`), we read the JWT `aud` claim if the token has one, otherwise the returned `scope` string:
+   - Only Graph permissions (`Mail.Read`, `MailboxFolder.*`, `graph.microsoft.com`) -> route account to **Microsoft Graph** backend.
+   - Only Exchange permissions (`IMAP.AccessAsUser.All`, `outlook.office.com`) -> route account to **IMAP XOAUTH2** backend.
+   - Both or neither -> keep the requested protocol (**Graph** for Auto).
+   - Interactive sign-in never switches protocol from the returned scope: it verifies and stores the protocol whose scopes it requested (**Graph** by default, **IMAP XOAUTH2** only if chosen in Settings).
 
 Sources:
 - Mozilla Thunderbird `comm-central`: `https://hg.mozilla.org/comm-central/raw-file/tip/mailnews/base/src/OAuth2Providers.sys.mjs`

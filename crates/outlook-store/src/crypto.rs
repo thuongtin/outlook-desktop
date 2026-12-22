@@ -15,7 +15,8 @@ pub const KEYCHAIN_ACCOUNT: &str = "vault-master-dek";
 
 #[derive(Debug, Error)]
 pub enum VaultError {
-    #[error("keychain access failed: {0}")]
+    #[cfg_attr(target_os = "windows", error("Windows DPAPI access failed: {0}"))]
+    #[cfg_attr(not(target_os = "windows"), error("keychain access failed: {0}"))]
     Keychain(String),
     #[error("invalid master key length (expected 32 bytes)")]
     InvalidKeyLength,
@@ -32,6 +33,7 @@ pub enum SecretKind {
     Refresh,
     Access,
     Password,
+    TelegramBotToken,
 }
 
 impl SecretKind {
@@ -40,6 +42,7 @@ impl SecretKind {
             Self::Refresh => "refresh",
             Self::Access => "access",
             Self::Password => "password",
+            Self::TelegramBotToken => "telegram_bot_token",
         }
     }
 }

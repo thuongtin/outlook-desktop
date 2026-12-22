@@ -1,0 +1,7 @@
+# A synchronous native dialog runs its own message loop on the calling thread. From a
+# GPUI handler the app is still borrowed, so any task or frame run by that loop
+# panics with "RefCell already borrowed" (it crashed Windows builds).
+disallowed-types = [
+    { path = "rfd::FileDialog", reason = "use crate::file_dialog::pick_then, which awaits rfd::AsyncFileDialog outside any app borrow" },
+    { path = "rfd::MessageDialog", reason = "blocks with the app borrowed; use window.prompt or an in-app dialog" },
+]

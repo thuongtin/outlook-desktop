@@ -8,8 +8,8 @@ use outlook_auth::{
 use outlook_core::import::{ImportParseOptions, parse_import_text};
 use outlook_core::{
     Account, AccountEvent, AccountStateSnapshot, AppSettings, Folder, MessageDetail,
-    MessageSummary, NewMessageNotice, ParsedImportAccount, ProtocolKind, SearchQuery, SecretString,
-    THUNDERBIRD_CLIENT_ID, apply_transition,
+    MessageSummary, NewMessageNotice, OutgoingState, ParsedImportAccount, ProtocolKind, ReplyMode,
+    SearchQuery, SecretString, THUNDERBIRD_CLIENT_ID, apply_transition,
 };
 use outlook_scheduler::scheduler::now_epoch_ms;
 use outlook_scheduler::{MailScheduler, SchedulerEvent};
@@ -19,7 +19,46 @@ use outlook_store::{
 use tokio::sync::{broadcast, mpsc};
 
 use crate::bridge_login::{ActiveLoginRegistry, LoginFinalizeCtx, finish_interactive_login};
+use crate::bridge_send::{ReplyController, SendAction};
 use crate::notifications::{NativeNotifications, NotificationPolicy};
+
+#[path = "bridge_notify.rs"]
+mod notify;
+pub use mcp::{McpStatus, sidecar_path};
+pub use notify::{TelegramStatus, seed_demo_telegram};
+#[path = "bridge_mcp.rs"]
+mod mcp;
+#[path = "bridge_rules.rs"]
+mod rules;
+pub use rules::{RuleRow, RulesSnapshot, TestRow, seed_demo_rules};
+
+/// Which OAuth client an interactive sign-in uses.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LoginClient {
+    /// The client id stored with the account.
+    #[default]
+    Stored,
+    /// The app's own default client, saved with the new tokens.
+    Default,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LoginOptions {
+    pub client: LoginClient,
+    pub protocol: Option<ProtocolKind>,
+}
+
+/// The client id to sign in with, and the one to store if sign-in succeeds.
+pub fn login_client_id(stored: &str, client: LoginClient) -> (String, Option<&'static str>) {
+    match client {
+        LoginClient::Default => (
+            THUNDERBIRD_CLIENT_ID.to_owned(),
+            Some(THUNDERBIRD_CLIENT_ID),
+        ),
+        LoginClient::Stored if stored.is_empty() => (THUNDERBIRD_CLIENT_ID.to_owned(), None),
+        LoginClient::Stored => (stored.to_owned(), None),
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum UiNotification {
@@ -47,6 +86,14 @@ pub enum UiNotification {
         message: String,
     },
     MessageDetailLoaded(Box<MessageDetail>),
+    ReplyPrepared {
+        message_id: i64,
+        result: Result<i64, String>,
+    },
+    ReplyFinished {
+        outgoing_id: i64,
+        result: Result<OutgoingState, String>,
+    },
     ServerSearchCompleted {
         generation: u64,
         query: String,
@@ -64,10 +111,14 @@ pub struct BackendHandle {
     tokens: TokenManager,
     scheduler: MailScheduler,
     native_notifications: NativeNotifications,
+    replies: ReplyController,
     ui_tx: mpsc::UnboundedSender<UiNotification>,
     ui_rx: Arc<Mutex<Option<mpsc::UnboundedReceiver<UiNotification>>>>,
     login_registry: ActiveLoginRegistry,
     in_flight_body: Arc<Mutex<Option<tokio::task::AbortHandle>>>,
+    /// Present only in the instance that runs rules and sends alerts.
+    telegram: Option<outlook_notify::TelegramClient>,
+    mcp: mcp::McpState,
 }
 
 impl BackendHandle {
@@ -77,6 +128,7 @@ impl BackendHandle {
         tokens: TokenManager,
         scheduler: MailScheduler,
         native_notifications: NativeNotifications,
+        replies: ReplyController,
     ) -> Self {
         let _ = store.recover_interrupted_logins(now_epoch_ms());
         let (ui_tx, ui_rx) = mpsc::unbounded_channel();
@@ -183,10 +235,13 @@ impl BackendHandle {
             tokens,
             scheduler,
             native_notifications,
+            replies,
             ui_tx,
             ui_rx: Arc::new(Mutex::new(Some(ui_rx))),
             login_registry: ActiveLoginRegistry::default(),
             in_flight_body: Arc::new(Mutex::new(None)),
+            telegram: None,
+            mcp: Default::default(),
         }
     }
 
@@ -299,6 +354,15 @@ impl BackendHandle {
 
     pub fn authorize_notifications(&self) {
         self.native_notifications.authorize();
+    }
+
+    pub fn authorize_reply_notifications(&self) {
+        let tx = self.ui_tx.clone();
+        self.native_notifications.authorize_replies(move |result| {
+            if let Err(message) = result {
+                let _ = tx.send(UiNotification::ToastError(message.into()));
+            }
+        });
     }
 
     pub fn send_test_notification(&self, sound: bool) {
@@ -499,15 +563,44 @@ impl BackendHandle {
         }
     }
 
+    pub fn replies(&self) -> &ReplyController {
+        &self.replies
+    }
+
+    pub fn prepare_reply(&self, message_id: i64, mode: ReplyMode) {
+        let replies = self.replies.clone();
+        let tx = self.ui_tx.clone();
+        self.rt.spawn(async move {
+            let result = replies.prepare(message_id, mode).await.map(|row| row.id);
+            let _ = tx.send(UiNotification::ReplyPrepared { message_id, result });
+        });
+    }
+
+    pub fn run_reply(&self, action: SendAction, outgoing_id: i64, revision: i64) {
+        let replies = self.replies.clone();
+        let tx = self.ui_tx.clone();
+        self.rt.spawn(async move {
+            let result = replies.run(action, outgoing_id, revision).await;
+            let _ = tx.send(UiNotification::ReplyFinished {
+                outgoing_id,
+                result,
+            });
+        });
+    }
+
     pub fn start_browser_login(&self, account_id: i64) {
+        self.start_browser_login_with(account_id, LoginOptions::default());
+    }
+
+    pub fn start_browser_login_with(&self, account_id: i64, options: LoginOptions) {
         let Some(acct) = self.store.get_account(account_id).ok().flatten() else {
             return;
         };
         let settings = self.load_settings();
-        let protocol = match acct.protocol {
+        let protocol = options.protocol.unwrap_or(match acct.protocol {
             ProtocolKind::Auto => settings.default_interactive_protocol,
             other => other,
-        };
+        });
         let (generation, phase_cancel_rx, mut finalize_cancel_rx) =
             self.login_registry.start(account_id);
 
@@ -530,11 +623,7 @@ impl BackendHandle {
         let registry = self.login_registry.clone();
 
         self.rt.spawn(async move {
-            let client_id = if acct.client_id.is_empty() {
-                THUNDERBIRD_CLIENT_ID.to_owned()
-            } else {
-                acct.client_id.clone()
-            };
+            let (client_id, persist) = login_client_id(&acct.client_id, options.client);
             let session = match LoopbackLoginSession::start(
                 tokens.endpoints(),
                 &client_id,
@@ -557,6 +646,7 @@ impl BackendHandle {
                             email: &acct.email,
                             current_logging_in: &logging_in.next,
                             requested_protocol: protocol,
+                            persist_client_id: persist,
                         },
                         Err(e),
                     )
@@ -593,6 +683,7 @@ impl BackendHandle {
                     email: &acct.email,
                     current_logging_in: &logging_in.next,
                     requested_protocol: protocol,
+                    persist_client_id: persist,
                 },
                 result,
             )
@@ -658,6 +749,7 @@ impl BackendHandle {
                             email: &acct.email,
                             current_logging_in: &logging_in.next,
                             requested_protocol: protocol,
+                            persist_client_id: None,
                         },
                         Err(e),
                     )
@@ -693,6 +785,7 @@ impl BackendHandle {
                     email: &acct.email,
                     current_logging_in: &logging_in.next,
                     requested_protocol: protocol,
+                    persist_client_id: None,
                 },
                 result,
             )
@@ -730,5 +823,20 @@ pub fn open_url_in_browser(url: &str) {
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
+}
+
+#[cfg(test)]
+mod login_client_tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn an_unfamiliar_client_is_kept_unless_the_default_is_chosen() {
+        let (used, saved) = login_client_id("custom", LoginClient::Stored);
+        assert_eq!((used.as_str(), saved), ("custom", None));
+        let (used, saved) = login_client_id("custom", LoginClient::Default);
+        assert_eq!(used, THUNDERBIRD_CLIENT_ID);
+        assert_eq!(saved, Some(THUNDERBIRD_CLIENT_ID));
+        assert_eq!(login_client_id("", LoginClient::Stored).1, None);
     }
 }

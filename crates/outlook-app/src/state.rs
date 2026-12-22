@@ -12,13 +12,17 @@ use outlook_core::{
 
 use crate::autocomplete::AutocompleteState;
 use crate::bridge::{BackendHandle, UiNotification};
+use crate::compose_state::ComposeState;
+use crate::feedback::{CopyFeedback, error_toast};
 use crate::import_state::ImportModalState;
 use crate::keybindings::{
-    CTX_APP, CheckCurrentAccount, DismissOverlay, FocusSearchOrFilter, ToggleCommandPalette,
+    CTX_APP, CheckCurrentAccount, CopyAllMessage, DismissOverlay, FocusSearchOrFilter, OpenReply,
+    ToggleCommandPalette,
 };
 use crate::palette::{CommandPaletteState, PaletteMode};
 use crate::views;
 use crate::views::accounts_table::AccountsTableDelegate;
+use crate::views::telegram_settings::TelegramForm;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum NavTab {
@@ -26,6 +30,7 @@ pub enum NavTab {
     Accounts,
     Mailbox,
     Search,
+    Rules,
     Settings,
 }
 
@@ -42,6 +47,15 @@ pub struct LaunchOptions {
     pub db_path: Option<PathBuf>,
     pub use_test_vault: bool,
     pub demo_seed: bool,
+    /// Telegram state to show with demo data: configured, rejected or unknown.
+    pub demo_telegram: Option<String>,
+    /// Which made-up rules screen to open, for screenshots.
+    pub demo_rules: Option<String>,
+    /// `light` or `dark`; follows the system when unset.
+    pub theme: Option<String>,
+    /// Initial window size and settings scroll, for screenshots.
+    pub window_size: Option<(f32, f32)>,
+    pub scroll_y: Option<f32>,
     pub allow_test_notification: bool,
     pub open_import_modal: bool,
     pub open_palette: bool,
@@ -88,6 +102,8 @@ pub struct OutlookAppView {
     pub palette_synced_cursor: usize,
     pub palette_synced_mode: PaletteMode,
 
+    pub(crate) file_dialog: crate::file_dialog::FileDialogGate,
+
     // Import modal state
     pub import_modal: ImportModalState,
     pub import_input: Entity<TextareaState>,
@@ -107,6 +123,9 @@ pub struct OutlookAppView {
 
     // Search state
     pub search_input: Entity<InputState>,
+    pub telegram: TelegramForm,
+    pub settings_scroll: ScrollHandle,
+    pub rules: crate::rules_state::RulesState,
     pub search_autocomplete: AutocompleteState,
     pub search_ac_scroll: ScrollHandle,
     pub search_debounce_gen: u64,
@@ -135,6 +154,9 @@ pub struct OutlookAppView {
     pub in_flight_accounts: usize,
     pub active_login: Option<ActiveLoginBanner>,
     pub status_banner: Option<String>,
+
+    pub compose: ComposeState,
+    pub copy_feedback: CopyFeedback,
 }
 
 impl OutlookAppView {
@@ -170,6 +192,7 @@ impl OutlookAppView {
             InputState::new(window, cx).placeholder("Search accounts (10,000+ supported)...")
         });
         let focus_handle = cx.focus_handle();
+        let telegram = TelegramForm::new(&backend, window, cx);
 
         let settings = backend.load_settings();
         let accounts = backend.list_accounts();
@@ -261,6 +284,7 @@ impl OutlookAppView {
             account_filter_input,
             quick_add_email_input,
             show_quick_add: false,
+            file_dialog: Default::default(),
             _subscriptions: subscriptions,
             palette_input,
             palette: CommandPaletteState::default(),
@@ -284,6 +308,21 @@ impl OutlookAppView {
             mailbox_otp_only: false,
             body_view_mode: BodyViewMode::Rich,
             search_input,
+            telegram,
+            rules: {
+                let rules = crate::rules_state::RulesState::default();
+                if let Some(y) = opts.scroll_y {
+                    rules.scroll.set_offset(point(px(0.), px(-y)));
+                }
+                rules
+            },
+            settings_scroll: {
+                let handle = ScrollHandle::new();
+                if let Some(y) = opts.scroll_y {
+                    handle.set_offset(point(px(0.), px(-y)));
+                }
+                handle
+            },
             search_autocomplete: AutocompleteState::default(),
             search_ac_scroll: ScrollHandle::new(),
             search_debounce_gen: 0,
@@ -307,7 +346,30 @@ impl OutlookAppView {
             in_flight_accounts: 0,
             active_login: None,
             status_banner: None,
+            compose: ComposeState::default(),
+            copy_feedback: CopyFeedback::default(),
         };
+        view.start_rules_refresh(cx);
+        // A reply being typed must survive closing the window or quitting.
+        let weak = cx.weak_entity();
+        window.on_window_should_close(cx, move |_, cx| {
+            let _ = weak.update(cx, |view, cx| view.save_compose(cx));
+            true
+        });
+        cx.on_app_quit(|view, cx| {
+            view.save_compose(cx);
+            async {}
+        })
+        .detach();
+        if opts.demo_seed
+            && let Some(state) = &opts.demo_rules
+        {
+            view.rules_launch(state, window, cx);
+            // Opening a sub-screen scrolls to the top; keep the requested offset.
+            if let Some(y) = opts.scroll_y {
+                view.rules.scroll.set_offset(point(px(0.), px(-y)));
+            }
+        }
         if opts.demo_seed && opts.open_import_modal {
             view.import_modal.seed_demo_preview(
                 "alex.chen@outlook.com|demo|M.C501_BAY_demo_0123456789abcdefghijklmnopqrstuvwxyz|9e5f94bc-e8a4-4e73-b8be-63364c29d753|r1\n\
@@ -375,6 +437,12 @@ impl OutlookAppView {
         self.sync_accounts_table(cx);
         self.refresh_mailbox_data();
         self.refresh_local_search(cx);
+        cx.notify();
+    }
+
+    pub fn set_status_filter(&mut self, filter: Option<AccountStatus>, cx: &mut Context<Self>) {
+        self.status_filter = filter;
+        self.sync_accounts_table(cx);
         cx.notify();
     }
 
@@ -574,7 +642,7 @@ impl OutlookAppView {
             }
             UiNotification::ToastError(msg) => {
                 self.status_banner = Some(msg.clone());
-                window.push_notification(Notification::error(msg), cx);
+                window.push_notification(error_toast(msg), cx);
                 cx.notify();
             }
             UiNotification::BrowserLoginStarted {
@@ -618,13 +686,22 @@ impl OutlookAppView {
                 }
                 self.refresh_from_store(cx);
                 if ok {
+                    self.compose.signed_in.insert(account_id);
                     window.push_notification(Notification::success(message), cx);
                 } else {
-                    window.push_notification(Notification::warning(message), cx);
+                    window.push_notification(error_toast(message), cx);
                 }
                 cx.notify();
             }
+            UiNotification::ReplyPrepared { message_id, result } => {
+                self.on_reply_prepared(message_id, result, window, cx);
+            }
+            UiNotification::ReplyFinished {
+                outgoing_id,
+                result,
+            } => self.on_reply_finished(outgoing_id, result, window, cx),
             UiNotification::MessageDetailLoaded(detail) => {
+                self.rules_body_loaded(detail.summary.id, window, cx);
                 if self.selected_message_id == Some(detail.summary.id) {
                     self.selected_detail = Some(*detail);
                     cx.notify();
@@ -661,7 +738,7 @@ impl OutlookAppView {
                 } else if failed_accounts > 0 && live_results.is_empty() {
                     let detail = first_error.unwrap_or_else(|| "Unknown error".into());
                     window.push_notification(
-                        Notification::error(format!(
+                        error_toast(format!(
                             "Server search failed for {failed_accounts}/{targeted_accounts} account(s): {detail}"
                         )),
                         cx,
@@ -692,6 +769,7 @@ impl OutlookAppView {
 
 impl Render for OutlookAppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_compose(window, cx);
         let theme = cx.theme();
         let bg = theme.background;
         let border = theme.border;
@@ -701,6 +779,7 @@ impl Render for OutlookAppView {
             NavTab::Accounts => views::accounts::render_accounts_view(self, window, cx),
             NavTab::Mailbox => views::mailbox::render_mailbox_view(self, window, cx),
             NavTab::Search => views::search::render_search_view(self, window, cx),
+            NavTab::Rules => views::rules::render_rules_view(self, window, cx),
             NavTab::Settings => views::settings::render_settings_view(self, window, cx),
         };
 
@@ -733,6 +812,12 @@ impl Render for OutlookAppView {
             }))
             .on_action(cx.listener(|this, _: &CheckCurrentAccount, window, cx| {
                 this.check_current_account_shortcut(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CopyAllMessage, window, cx| {
+                this.copy_all_from_shortcut(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenReply, window, cx| {
+                this.reply_shortcut(window, cx);
             }))
             .on_action(cx.listener(|this, _: &DismissOverlay, window, cx| {
                 this.dismiss_top_overlay(window, cx);

@@ -89,6 +89,20 @@ impl Store {
         Ok(id)
     }
 
+    /// Takes the Junk role away from every folder of the account except `junk_folder_id`.
+    pub fn clear_other_junk_roles(
+        &self,
+        account_id: i64,
+        junk_folder_id: i64,
+    ) -> Result<(), StoreError> {
+        self.writer_conn().execute(
+            "UPDATE folders SET well_known_role = NULL
+             WHERE account_id = ?1 AND id <> ?2 AND well_known_role = 'junk'",
+            params![account_id, junk_folder_id],
+        )?;
+        Ok(())
+    }
+
     pub fn list_folders(&self, account_id: i64) -> Result<Vec<Folder>, StoreError> {
         let conn = self.reader_conn();
         let mut stmt = conn.prepare(
@@ -277,6 +291,7 @@ impl Store {
     }
 
     /// Checks whether this alternate remote ID represents a message already in the cache.
+    /// Copies in Junk do not count: nothing was announced for them.
     pub fn has_earlier_message_copy(
         &self,
         account_id: i64,
@@ -290,11 +305,13 @@ impl Store {
         self.writer_conn()
             .query_row(
                 "SELECT EXISTS (
-                     SELECT 1 FROM messages
-                     WHERE account_id = ?1
-                       AND TRIM(internet_message_id) <> ''
-                       AND TRIM(internet_message_id) = ?3
-                       AND id < (SELECT id FROM messages WHERE account_id = ?1 AND remote_id = ?2)
+                     SELECT 1 FROM messages m
+                     JOIN folders f ON f.id = m.folder_id
+                     WHERE m.account_id = ?1
+                       AND f.well_known_role IS NOT 'junk'
+                       AND TRIM(m.internet_message_id) <> ''
+                       AND TRIM(m.internet_message_id) = ?3
+                       AND m.id < (SELECT id FROM messages WHERE account_id = ?1 AND remote_id = ?2)
                  )",
                 params![account_id, remote_id, internet_message_id],
                 |row| row.get(0),
@@ -477,6 +494,28 @@ impl Store {
             out.push(r?);
         }
         Ok(out)
+    }
+
+    /// Newest mail the notification rules look at: Inbox and Junk, across all accounts.
+    pub fn list_rule_scope_messages(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<MessageSummary>, StoreError> {
+        let conn = self.reader_conn();
+        let mut stmt = conn.prepare(
+            r#"SELECT m.id, m.account_id, a.email, m.folder_id, m.remote_id, m.internet_message_id,
+                      m.received_at, m.first_seen_at, m.subject, m.sender_name, m.sender_email,
+                      m.snippet, m.otp_code, m.priority, m.is_read, m.has_attachments,
+                      m.size_bytes, m.body_text IS NOT NULL OR m.body_html_sanitized IS NOT NULL
+               FROM messages m
+               JOIN accounts a ON a.id = m.account_id
+               JOIN folders f ON f.id = m.folder_id
+               WHERE f.well_known_role IN ('inbox', 'junk')
+               ORDER BY m.received_at DESC, m.id DESC
+               LIMIT ?1"#,
+        )?;
+        let rows = stmt.query_map(params![limit.clamp(1, 500) as i64], map_message_summary_row)?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     /// Lists messages strictly from folders with `well_known_role = 'inbox'` across all accounts.

@@ -10,6 +10,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use thiserror::Error;
 
 use crate::crypto::{SecretKind, VaultCrypto, VaultError};
+use crate::rules::install_junk_rule_triggers;
 use crate::schema::{
     configure_connection, harden_db_permissions, prepare_db_permissions,
     rebuild_contact_index_conn, run_migrations,
@@ -46,6 +47,8 @@ pub struct RotateTokensInput<'a> {
     pub access_expires_at: i64,
     pub scope: &'a str,
     pub detected_protocol: Option<ProtocolKind>,
+    /// `None` keeps the stored value.
+    pub client_id: Option<&'a str>,
     pub now_ms: i64,
 }
 
@@ -71,6 +74,7 @@ impl Store {
         let writer = Connection::open(db_path)?;
         configure_connection(&writer, true)?;
         run_migrations(&writer)?;
+        install_junk_rule_triggers(&writer)?;
         harden_db_permissions(db_path, harden_parent)?;
 
         let reader = Connection::open_with_flags(
@@ -90,6 +94,7 @@ impl Store {
         let conn = Connection::open_in_memory()?;
         configure_connection(&conn, false)?;
         run_migrations(&conn)?;
+        install_junk_rule_triggers(&conn)?;
         let shared = Arc::new(Mutex::new(conn));
         Ok(Self {
             writer: shared.clone(),
@@ -416,6 +421,7 @@ impl Store {
                        access_expires_at = ?3,
                        granted_scope = ?4,
                        protocol = ?5,
+                       client_id = COALESCE(?9, client_id),
                        auth_state = 'ok',
                        last_error_code = NULL,
                        last_error_message = NULL,
@@ -433,7 +439,8 @@ impl Store {
                     proto.as_str(),
                     input.now_ms,
                     input.account_id,
-                    expected
+                    expected,
+                    input.client_id
                 ],
             )?,
             (None, Some(expected)) => conn.execute(
@@ -442,6 +449,7 @@ impl Store {
                        access_token_enc = ?2,
                        access_expires_at = ?3,
                        granted_scope = ?4,
+                       client_id = COALESCE(?8, client_id),
                        auth_state = 'ok',
                        last_error_code = NULL,
                        last_error_message = NULL,
@@ -458,7 +466,8 @@ impl Store {
                     input.scope,
                     input.now_ms,
                     input.account_id,
-                    expected
+                    expected,
+                    input.client_id
                 ],
             )?,
             (Some(proto), None) => conn.execute(
@@ -468,6 +477,7 @@ impl Store {
                        access_expires_at = ?3,
                        granted_scope = ?4,
                        protocol = ?5,
+                       client_id = COALESCE(?8, client_id),
                        auth_state = 'ok',
                        last_error_code = NULL,
                        last_error_message = NULL,
@@ -484,7 +494,8 @@ impl Store {
                     input.scope,
                     proto.as_str(),
                     input.now_ms,
-                    input.account_id
+                    input.account_id,
+                    input.client_id
                 ],
             )?,
             (None, None) => conn.execute(
@@ -493,6 +504,7 @@ impl Store {
                        access_token_enc = ?2,
                        access_expires_at = ?3,
                        granted_scope = ?4,
+                       client_id = COALESCE(?7, client_id),
                        auth_state = 'ok',
                        last_error_code = NULL,
                        last_error_message = NULL,
@@ -508,7 +520,8 @@ impl Store {
                     input.access_expires_at,
                     input.scope,
                     input.now_ms,
-                    input.account_id
+                    input.account_id,
+                    input.client_id
                 ],
             )?,
         };
@@ -639,6 +652,10 @@ impl Store {
             )?;
         }
         Ok(())
+    }
+
+    pub(crate) fn vault(&self) -> &VaultCrypto {
+        &self.crypto
     }
 
     pub fn load_settings(&self) -> Result<AppSettings, StoreError> {

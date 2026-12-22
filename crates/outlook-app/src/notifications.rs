@@ -1,15 +1,45 @@
 use std::collections::{HashSet, VecDeque};
 
-use outlook_core::{AppSettings, NewMessageNotice, redact_secrets_in_text};
+use outlook_core::{AppSettings, NewMessageNotice, OutgoingState, redact_secrets_in_text};
 
 #[cfg(all(not(test), target_os = "macos"))]
 mod macos;
 #[cfg(all(not(test), target_os = "macos"))]
 use macos as platform;
+#[cfg(any(test, target_os = "windows"))]
+mod serial;
 
 const MAX_INDIVIDUAL: usize = 3;
 const RECENT_MESSAGES: usize = 16_384;
 pub(crate) const SUPPRESSED: &str = "Native notifications are unavailable in this launch mode.";
+
+#[cfg(any(test, target_os = "macos"))]
+const NOTIFICATIONS_OFF: &str = "Notifications are off. Turn on Allow notifications in System Settings > Notifications > Outlook Desktop.";
+
+/// `UNErrorCodeNotificationsNotAllowed`: how macOS reports a refusal.
+#[cfg(any(test, target_os = "macos"))]
+fn not_allowed(domain: &str, code: isize) -> bool {
+    domain == "UNErrorDomain" && code == 1
+}
+
+/// What to tell the user about a macOS answer, `None` when there is nothing to
+/// report. `error` is the NSError domain and code; `fallback` covers any error
+/// that is not a refusal, and only those are logged.
+#[cfg(any(test, target_os = "macos"))]
+fn macos_failure(
+    granted: bool,
+    error: Option<(&str, isize)>,
+    fallback: &'static str,
+) -> Option<&'static str> {
+    match error {
+        Some((domain, code)) if !not_allowed(domain, code) => {
+            tracing::warn!(domain, code, "macOS notification request failed");
+            Some(fallback)
+        }
+        None if granted => None,
+        _ => Some(NOTIFICATIONS_OFF),
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct NativeNotifications {
@@ -28,7 +58,18 @@ impl NativeNotifications {
 
     pub(crate) fn authorize(self) {
         if self.automatic {
-            platform::authorize();
+            platform::authorize(|_| {});
+        }
+    }
+
+    /// Asked when MCP sending is on, whatever the new-mail setting says: a reply
+    /// sent by a client must be able to announce itself.
+    pub(crate) fn authorize_replies(
+        self,
+        report: impl Fn(Result<(), &'static str>) + Send + Sync + 'static,
+    ) {
+        if self.test_button {
+            platform::authorize(report);
         }
     }
 
@@ -42,6 +83,15 @@ impl NativeNotifications {
             for notice in policy.plan(notices, settings) {
                 platform::send(notice, settings.notify_sound, false, |_| {});
             }
+        }
+    }
+
+    /// A reply that left on an MCP client's request. Shown whatever the new-mail
+    /// notification settings say: the user did not press Send themselves.
+    pub(crate) fn mcp_reply(self, state: OutgoingState) {
+        // `test_button` is set whenever this launch may post notifications at all.
+        if self.test_button {
+            platform::send(mcp_notice(state), true, false, |_| {});
         }
     }
 
@@ -70,6 +120,19 @@ impl NativeNotifications {
 struct Notice {
     title: String,
     body: String,
+}
+
+/// No recipient, subject or text: notifications can be read on a lock screen.
+fn mcp_notice(state: OutgoingState) -> Notice {
+    Notice {
+        title: "Outlook Desktop: Reply sent through MCP".into(),
+        body: if state == OutgoingState::Sent {
+            "An AI client sent a reply. Check it in the app.".into()
+        } else {
+            "An AI client tried to send a reply and the result is unknown. Check it in the app."
+                .into()
+        },
+    }
 }
 
 type MessageKey = (i64, String);
@@ -190,27 +253,50 @@ fn sender_domain(address: &str) -> Option<&str> {
 #[cfg(all(not(test), target_os = "windows"))]
 mod platform {
     use super::Notice;
+    use super::serial::{Job, SerialQueue};
+    use std::sync::Arc;
     use tauri_winrt_notification::{Sound, Toast};
+
+    /// `Toast::show` is a blocking COM call that pumps window messages. On the
+    /// UI thread that redraws the window while GPUI still holds the app, so
+    /// every toast is shown from here.
+    static TOASTS: SerialQueue = SerialQueue::new(spawn_toast_thread);
+
+    fn spawn_toast_thread(work: Job) -> std::io::Result<()> {
+        std::thread::Builder::new()
+            .name("windows-toast".into())
+            .spawn(work)
+            .map(drop)
+    }
 
     pub(super) fn available() -> bool {
         true
     }
 
-    pub(super) fn authorize() {}
+    pub(super) fn authorize(_: impl Fn(Result<(), &'static str>)) {}
 
     pub(super) fn send(
         notice: Notice,
         sound: bool,
         _test: bool,
-        report: impl Fn(Result<(), &'static str>),
+        report: impl Fn(Result<(), &'static str>) + Send + Sync + 'static,
     ) {
+        let report = Arc::new(report);
+        let shown = report.clone();
+        if let Err(error) = TOASTS.submit(Box::new(move || shown(show(&notice, sound)))) {
+            tracing::warn!(%error, "Windows notification thread unavailable");
+            report(Err("Windows could not start the notification thread."));
+        }
+    }
+
+    fn show(notice: &Notice, sound: bool) -> Result<(), &'static str> {
         // The Windows installer must register this AppUserModelID for toast delivery.
-        let result = Toast::new("ThuongTin.OutlookDesktop")
+        Toast::new("ThuongTin.OutlookDesktop")
             .title(&notice.title)
             .text1(&notice.body)
             .sound(sound.then_some(Sound::Default))
-            .show();
-        report(result.map_err(|_| "Windows could not submit the toast. Check app registration and system notification settings."));
+            .show()
+            .map_err(|_| "Windows could not submit the toast. Check app registration and system notification settings.")
     }
 }
 
@@ -222,7 +308,7 @@ mod platform {
         false
     }
 
-    pub(super) fn authorize() {}
+    pub(super) fn authorize(_: impl Fn(Result<(), &'static str>)) {}
 
     pub(super) fn send(
         _notice: Notice,
@@ -333,6 +419,38 @@ mod tests {
                 .is_empty()
         );
         assert!(policy.plan(&[item], &AppSettings::default()).is_empty());
+    }
+
+    const OTHER: &str = "generic";
+
+    #[test]
+    fn granted_permission_reports_nothing() {
+        assert_eq!(macos_failure(true, None, OTHER), None);
+    }
+
+    #[test]
+    fn refusal_without_an_error_names_the_settings_path() {
+        let message = macos_failure(false, None, OTHER);
+        assert_eq!(message, Some(NOTIFICATIONS_OFF));
+        assert!(NOTIFICATIONS_OFF.contains("System Settings > Notifications > Outlook Desktop"));
+    }
+
+    #[test]
+    fn not_allowed_error_is_a_refusal() {
+        for granted in [false, true] {
+            let error = Some(("UNErrorDomain", 1));
+            assert_eq!(
+                macos_failure(granted, error, OTHER),
+                Some(NOTIFICATIONS_OFF)
+            );
+        }
+    }
+
+    #[test]
+    fn any_other_error_keeps_the_generic_message() {
+        for error in [("UNErrorDomain", 100), ("NSCocoaErrorDomain", 1)] {
+            assert_eq!(macos_failure(false, Some(error), OTHER), Some(OTHER));
+        }
     }
 
     #[test]

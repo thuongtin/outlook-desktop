@@ -3,15 +3,15 @@ use std::sync::Arc;
 use gpui_kit::component::button::*;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::Textarea;
-use gpui_kit::component::notification::Notification;
 use gpui_kit::component::scroll::{ScrollableElement, Scrollbar};
-use gpui_kit::component::tag::Tag;
 use gpui_kit::component::*;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
+use crate::feedback::error_toast;
 use crate::import_state::{PreviewFilter, PreviewRow, filtered_row_count_for, preview_row_at};
 use crate::state::OutlookAppView;
+use crate::ui;
 
 const INPUT_AREA_HEIGHT_PX: f32 = 112.0;
 const PREVIEW_TABLE_HEIGHT_PX: f32 = 168.0;
@@ -33,10 +33,9 @@ pub fn render_import_modal(
     cx: &mut Context<OutlookAppView>,
 ) -> AnyElement {
     let theme = cx.theme();
-    let bg = theme.background;
     let border = theme.border;
     let muted = theme.muted_foreground;
-    let secondary = theme.secondary;
+    let secondary = ui::color(ui::palette(cx).surface);
     let mono_font = theme.mono_font_family.clone();
 
     let modal = &view.import_modal;
@@ -97,13 +96,13 @@ pub fn render_import_modal(
                 uniform_list(
                     "import-preview-list",
                     filtered_count,
-                    move |range, _window, _cx| {
+                    move |range, _window, cx| {
                         let mut items = Vec::with_capacity(range.len());
                         for ix in range {
                             let Some(row) = preview_row_at(&preview_arc, active_filter, ix) else {
                                 continue;
                             };
-                            items.push(render_preview_row(row, border, muted));
+                            items.push(render_preview_row(row, border, muted, cx));
                         }
                         items
                     },
@@ -126,22 +125,18 @@ pub fn render_import_modal(
     div()
         .absolute()
         .inset_0()
-        .bg(hsla(0.0, 0.0, 0.05, 0.45))
+        // Nothing behind the overlay gets clicks, hover or scrolling.
+        .occlude()
+        .bg(ui::scrim())
         .flex()
         .items_center()
         .justify_center()
         .p_4()
         .child(
-            div()
-                .v_flex()
+            ui::floating(cx)
                 .w(px(780.))
                 .max_w_full()
                 .max_h_full()
-                .overflow_hidden()
-                .rounded_xl()
-                .bg(bg)
-                .border_1()
-                .border_color(border)
                 .child(
                     div()
                         .v_flex()
@@ -190,14 +185,11 @@ pub fn render_import_modal(
                                                 .child(preview_title),
                                         )
                                         .child(
-                                            div()
-                                                .h_flex()
+                                            ui::segment_track(cx)
                                                 .flex_shrink_0()
-                                                .items_center()
-                                                .gap_1()
                                                 .when_some(
                                                     modal.override_error.clone(),
-                                                    |el, err| el.child(Tag::danger().child(err)),
+                                                    |el, err| el.child(ui::badge(err, ui::palette(cx).danger)),
                                                 )
                                                 .child(render_filter_button(
                                                     "imp-filter-all",
@@ -327,7 +319,11 @@ pub fn render_import_modal(
                                 .text_xs()
                                 .text_color(muted)
                                 .truncate()
-                                .child("Tokens are AES-256-GCM encrypted using macOS Keychain master key."),
+                                .child(if cfg!(target_os = "windows") {
+                                    "Tokens are AES-256-GCM encrypted using a Windows DPAPI protected master key."
+                                } else {
+                                    "Tokens are AES-256-GCM encrypted using macOS Keychain master key."
+                                }),
                         )
                         .child(
                             div()
@@ -336,7 +332,7 @@ pub fn render_import_modal(
                                 .gap_2()
                                 .child(
                                     Button::new("imp-cancel")
-                                        .outline()
+                                        .secondary()
                                         .small()
                                         .disabled(is_importing)
                                         .label("Cancel")
@@ -381,7 +377,7 @@ fn render_toolbar(
         .gap_2()
         .child(
             Button::new("imp-pick-file")
-                .outline()
+                .secondary()
                 .small()
                 .disabled(is_importing)
                 .label("Choose .txt File...")
@@ -389,27 +385,33 @@ fn render_toolbar(
                     if this.import_modal.is_importing() {
                         return;
                     }
-                    if let Some(path) = rfd::FileDialog::new()
-                        .add_filter("Text files", &["txt", "csv"])
-                        .pick_file()
-                    {
-                        match std::fs::read_to_string(&path) {
-                            Ok(text) => {
-                                this.load_import_raw_text(text, true, 0, window, cx);
+                    let session = this.import_modal.session();
+                    this.pick_then(
+                        window,
+                        cx,
+                        |dialog| dialog.add_filter("Text files", &["txt", "csv"]).pick_file(),
+                        move |this, file, window, cx| {
+                            if !this.import_modal.accepts_pick(session) {
+                                return;
                             }
-                            Err(e) => {
-                                window.push_notification(
-                                    Notification::error(format!("Failed to read file: {e}")),
-                                    cx,
-                                );
+                            match std::fs::read_to_string(file.path()) {
+                                Ok(text) => {
+                                    this.load_import_raw_text(text, true, 0, window, cx);
+                                }
+                                Err(e) => {
+                                    window.push_notification(
+                                        error_toast(format!("Failed to read file: {e}")),
+                                        cx,
+                                    );
+                                }
                             }
-                        }
-                    }
+                        },
+                    );
                 })),
         )
         .child(
             Button::new("imp-paste-btn")
-                .outline()
+                .secondary()
                 .small()
                 .disabled(is_importing)
                 .label(if has_input {
@@ -424,7 +426,7 @@ fn render_toolbar(
         .when(has_input || show_raw, |el| {
             el.child(
                 Button::new("imp-toggle-raw")
-                    .outline()
+                    .secondary()
                     .small()
                     .disabled(is_importing)
                     .label(if show_raw {
@@ -441,7 +443,7 @@ fn render_toolbar(
             )
             .child(
                 Button::new("imp-clear-btn")
-                    .outline()
+                    .secondary()
                     .small()
                     .disabled(is_importing)
                     .label("Clear")
@@ -452,7 +454,7 @@ fn render_toolbar(
         })
         .child(
             Button::new("imp-pick-tokens-dir")
-                .outline()
+                .secondary()
                 .small()
                 .disabled(is_importing)
                 .label("Override Tokens Dir...")
@@ -460,11 +462,20 @@ fn render_toolbar(
                     if this.import_modal.is_importing() {
                         return;
                     }
-                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                        this.import_modal.tokens_dir = Some(dir);
-                        this.schedule_import_parse(0, window, cx);
-                        cx.notify();
-                    }
+                    let session = this.import_modal.session();
+                    this.pick_then(
+                        window,
+                        cx,
+                        |dialog| dialog.pick_folder(),
+                        move |this, dir, window, cx| {
+                            if !this.import_modal.accepts_pick(session) {
+                                return;
+                            }
+                            this.import_modal.tokens_dir = Some(dir.path().to_path_buf());
+                            this.schedule_import_parse(0, window, cx);
+                            cx.notify();
+                        },
+                    );
                 })),
         )
         .child(
@@ -549,7 +560,7 @@ fn render_masked_summary_box(
                         .truncate()
                         .child(count_label),
                 )
-                .child(Tag::info().rounded_full().child("Masked")),
+                .child(ui::badge("Masked", ui::palette(_cx).busy)),
         )
         .child(samples_col)
         .into_any_element()
@@ -569,6 +580,7 @@ fn render_raw_editor_box(
         .overflow_hidden()
         .child(
             Textarea::new(&view.import_input)
+                .bg(ui::field_fill(cx))
                 .h(px(INPUT_AREA_HEIGHT_PX))
                 .readonly(is_importing)
                 .font_family(mono_font)
@@ -591,12 +603,7 @@ fn render_filter_button(
     target: PreviewFilter,
     cx: &mut Context<OutlookAppView>,
 ) -> AnyElement {
-    let btn = Button::new(id).xsmall().label(label);
-    let btn = if selected {
-        btn.primary()
-    } else {
-        btn.outline()
-    };
+    let btn = ui::segment(Button::new(id).small().label(label), selected, cx);
     btn.on_click(cx.listener(move |this, _, _, cx| {
         this.import_modal.preview_filter = target;
         this.import_modal
@@ -607,13 +614,13 @@ fn render_filter_button(
     .into_any_element()
 }
 
-fn render_preview_row(row: PreviewRow<'_>, border: Hsla, muted: Hsla) -> AnyElement {
+fn render_preview_row(row: PreviewRow<'_>, border: Hsla, muted: Hsla, cx: &App) -> AnyElement {
     match row {
         PreviewRow::Valid(acct) => {
             let status_badge = if acct.refresh_token.is_some() {
-                Tag::success().rounded_full().child("Ready (with token)")
+                ui::badge("Ready (with token)", ui::palette(cx).ok)
             } else {
-                Tag::info().rounded_full().child("Needs login")
+                ui::badge("Needs login", ui::palette(cx).idle)
             };
             div()
                 .h_flex()
@@ -699,7 +706,7 @@ fn render_preview_row(row: PreviewRow<'_>, border: Hsla, muted: Hsla) -> AnyElem
                     .flex_shrink_0()
                     .flex()
                     .justify_end()
-                    .child(Tag::danger().rounded_full().child("Rejected")),
+                    .child(ui::badge("Rejected", ui::palette(cx).danger)),
             )
             .into_any_element(),
     }

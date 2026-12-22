@@ -90,14 +90,25 @@ impl MailBackend for CountingMockBackend {
         _access_token: &SecretString,
         _email: &str,
         _folder_remote_id: &str,
-        _message_remote_id: &str,
+        message_remote_id: &str,
         _max_bytes: usize,
     ) -> Result<Vec<u8>, MailError> {
         let cur = self.active.fetch_add(1, Ordering::SeqCst) + 1;
         self.peak.fetch_max(cur, Ordering::SeqCst);
         tokio::time::sleep(Duration::from_millis(self.delay_ms)).await;
         self.active.fetch_sub(1, Ordering::SeqCst);
-        Ok(b"Subject: Test\r\n\r\nHello".to_vec())
+        Ok(format!("Subject: Test\r\nX-Remote-Id: {message_remote_id}\r\n\r\nHello").into_bytes())
+    }
+
+    async fn resolve_remote_id(
+        &self,
+        _access_token: &SecretString,
+        stored_id: &str,
+        _internet_message_id: &str,
+    ) -> Result<Option<String>, MailError> {
+        Ok(stored_id
+            .starts_with("m-imapid@")
+            .then(|| "looked-up-id".to_owned()))
     }
 
     async fn search_server(
@@ -660,4 +671,69 @@ async fn sync_folder_populates_non_inbox_folder_messages() {
         .unwrap();
     assert_eq!(junk_msgs.len(), 1);
     assert_eq!(junk_msgs[0].remote_id, "m-junk@outlook.com-AAMkJunkFolder");
+}
+
+#[tokio::test]
+async fn full_mime_is_fetched_with_the_looked_up_message_id() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": "acc_mime",
+            "refresh_token": "M.C501_BAY_mime_rot_0123456789abcdefghijklmnop",
+            "expires_in": 3600,
+            "scope": "Mail.ReadWrite"
+        })))
+        .mount(&server)
+        .await;
+
+    let crypto =
+        VaultCrypto::from_provider(&InMemoryKeyProvider::from_bytes([6u8; 32])).expect("crypto");
+    let store = Store::open_in_memory(crypto).expect("store");
+    let parsed = parse_import_text(
+        &format!(
+            "imapid@outlook.com|pw|M.C501_BAY_tok_m_0123456789abcdefghijklmnop|{THUNDERBIRD_CLIENT_ID}\n"
+        ),
+        ImportParseOptions::default(),
+    );
+    store
+        .import_accounts(&parsed.accounts, false, 1_000)
+        .unwrap();
+    let mock = Arc::new(CountingMockBackend {
+        active: AtomicUsize::new(0),
+        peak: AtomicUsize::new(0),
+        calls: AtomicUsize::new(0),
+        delay_ms: 0,
+        rate_limit_email: None,
+        clock_bump_ms: None,
+        server_search_hits: Vec::new(),
+    });
+    let tokens = TokenManager::new(
+        store.clone(),
+        OAuthEndpoints {
+            token_url: format!("{}/token", server.uri()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let engine = Arc::new(AccountSyncEngine::new(
+        store.clone(),
+        tokens,
+        SyncBackends {
+            graph: mock.clone(),
+            imap: mock.clone(),
+        },
+    ));
+    let scheduler = MailScheduler::new(store.clone(), engine, 1);
+    let _ = scheduler.check_all_accounts(false, 10_000).await;
+    let message = store.list_messages(None, None, false, 1).unwrap().remove(0);
+    let detail = store.get_message_detail(message.id).unwrap().unwrap();
+
+    let raw = scheduler
+        .engine()
+        .fetch_message_mime(&detail, 20_000)
+        .await
+        .unwrap();
+
+    assert!(String::from_utf8_lossy(&raw).contains("X-Remote-Id: looked-up-id"));
 }

@@ -1,13 +1,13 @@
 # Outlook Desktop
 
-Ứng dụng desktop đa nền tảng (**macOS Apple Silicon** và **Windows x64**) viết bằng Rust với **GPUI** và **gpui-kit 1.1.0**, hỗ trợ quản lý, kiểm tra, tìm kiếm và nhận thông báo cho hàng loạt hộp thư Outlook / Hotmail / Microsoft 365 sử dụng public OAuth2 client của Mozilla Thunderbird (`9e5f94bc-e8a4-4e73-b8be-63364c29d753`).
+Ứng dụng desktop đa nền tảng (**macOS Apple Silicon** và **Windows x64**) viết bằng Rust với **GPUI** và **gpui-kit 1.1.0**, hỗ trợ quản lý, kiểm tra, tìm kiếm, trả lời thư và nhận thông báo cho hàng loạt hộp thư Outlook / Hotmail / Microsoft 365 sử dụng public OAuth2 client của Mozilla Thunderbird (`9e5f94bc-e8a4-4e73-b8be-63364c29d753`).
 
 ## Tải bản phát hành (Releases)
 
 Tải bản dựng sẵn tại [GitHub Releases](https://github.com/thuongtin/outlook-desktop/releases):
 
-- **macOS (Apple Silicon arm64)**: `Outlook-Desktop-v0.2.1-macos-arm64.dmg` (đã ký mã và công chứng Apple). Mở tệp `.dmg` và kéo **Outlook Desktop.app** vào thư mục **Applications**.
-- **Windows (x64)**: `Outlook-Desktop-v0.2.1-windows-x64.zip` (chưa ký mã số / unsigned). Giải nén và chạy `outlook-desktop.exe`.
+- **macOS (Apple Silicon arm64)**: `Outlook-Desktop-v0.3.0-macos-arm64.dmg` (đã ký mã và công chứng Apple). Mở tệp `.dmg` và kéo **Outlook Desktop.app** vào thư mục **Applications**.
+- **Windows (x64)**: `Outlook-Desktop-v0.3.0-windows-x64.zip` (chưa ký mã số / unsigned). Giải nén toàn bộ vào một thư mục cố định và chạy `outlook-desktop.exe`; giữ `outlook-mcp.exe` nằm cùng thư mục.
   - **Lưu ý Windows SmartScreen**: Do bản Windows chưa có chứng chỉ ký mã thương mại, Windows Defender SmartScreen có thể hiển thị cảnh báo "Windows protected your PC" khi mở lần đầu. Bấm **More info** rồi chọn **Run anyway** để chạy ứng dụng.
   - **Thông báo trên Windows**: Ứng dụng dùng WinRT Toast với AppUserModelID `ThuongTin.OutlookDesktop`. Khi chạy tệp `.exe` rời chưa cài đặt, Windows có thể không hiển thị toast cho đến khi tạo lối tắt (shortcut) trong Start Menu có gắn AppUserModelID `ThuongTin.OutlookDesktop` (xem hướng dẫn chi tiết trong tệp `README.txt` đi kèm gói `.zip` hoặc mục Thông báo hệ thống bên dưới).
 - Đối chiếu mã kiểm tra toàn vẹn bằng tệp `SHA256SUMS.txt` đi kèm bản phát hành:
@@ -16,7 +16,7 @@ Tải bản dựng sẵn tại [GitHub Releases](https://github.com/thuongtin/ou
   shasum -a 256 -c SHA256SUMS.txt
 
   # Windows PowerShell
-  Get-FileHash .\Outlook-Desktop-v0.2.1-windows-x64.zip -Algorithm SHA256
+  Get-FileHash .\Outlook-Desktop-v0.3.0-windows-x64.zip -Algorithm SHA256
   ```
 
 ## Ảnh chụp màn hình
@@ -37,6 +37,10 @@ Tải bản dựng sẵn tại [GitHub Releases](https://github.com/thuongtin/ou
 | --- | --- |
 | ![Search Autocomplete](docs/screenshots/08-search-autocomplete.png) | ![Settings](docs/screenshots/05-settings.png) |
 
+| Soạn quy tắc báo Telegram (AND / OR / NOT) |
+| --- |
+| ![Rules](docs/screenshots/09-rules.png) |
+
 ## Tính năng chính
 
 - **Quản lý hàng chục nghìn tài khoản mượt mà**: bảng tài khoản ảo hóa (`gpui-kit` `DataTable`) hỗ trợ chọn nhiều dòng, sắp xếp theo cột, menu ngữ cảnh chuột phải, thao tác hàng loạt (Check / Sign Out / Delete) và 7 trạng thái đăng nhập (`Not logged in`, `Logging in`, `OK`, `Token expired`, `Locked / Verify`, `Rate limited`, `Error`).
@@ -54,6 +58,11 @@ Tải bản dựng sẵn tại [GitHub Releases](https://github.com/thuongtin/ou
   - Tìm kiếm tức thì khi gõ bằng **SQLite FTS5** (nhúng sẵn qua `rusqlite` với feature `bundled`), hỗ trợ bỏ dấu tiếng Việt, giữ nút **Search Local (FTS5)** và **Search Server Now**.
   - Hỗ trợ đầy đủ 10 toán tử truy vấn: `from:`, `to:`, `subject:`, `has:attachment`, `is:unread`, `has:otp`, `account:`, `folder:`, `before:`, `after:`.
   - Gợi ý tự động người gửi/người nhận qua bảng chỉ mục `contact_index` (tối ưu cho >100.000 thư), lưu lịch sử tìm kiếm gần đây kèm nút xóa nhanh, điều hướng bằng `↑`/`↓` và `Tab`.
+- **Trả lời, bôi chọn và sao chép thư**:
+  - Bấm **Reply** hoặc **Reply all** ngay trong khung đọc. Nháp được giữ lại khi đóng khung trả lời. Tài khoản chưa có quyền gửi cần đăng nhập lại một lần.
+  - Bôi chọn được tiêu đề, người gửi, người nhận, nội dung và header; nút **Copy all** sao chép cả phần đang xem.
+- **Rule báo qua Telegram**: tạo cây điều kiện AND, OR, NOT để được báo khi có thư quan trọng, bằng bot Telegram của chính bạn (xem [hướng dẫn](#rule-và-thông-báo-qua-telegram)).
+- **MCP cho ứng dụng AI** (mặc định tắt): cho ứng dụng AI đọc thư, và nếu bạn cho phép thì soạn hoặc gửi trả lời (xem [hướng dẫn](#mcp-cho-ứng-dụng-ai)).
 - **Bảng lệnh nhanh (`Cmd+K` / `Ctrl+K`)**:
   - Mở nhanh từ mọi màn hình để chuyển tài khoản (tìm mờ fuzzy qua hơn 10.000 tài khoản), chuyển thư mục, chuyển màn hình, chạy thao tác nhanh (**Check All Now**, **Check Current Account**, **Import List**, **Add / Sign In**), hoặc gõ `/` để tìm thư trực tiếp kèm autocomplete.
 - **Thông báo hệ thống cho thư mới và mã OTP**:
@@ -76,11 +85,46 @@ Tải bản dựng sẵn tại [GitHub Releases](https://github.com/thuongtin/ou
 | `Cmd+K` | `Ctrl+K` | Mọi màn hình | Mở / đóng Bảng lệnh nhanh |
 | `Cmd+F` | `Ctrl+F` | Mọi màn hình | Trỏ nhanh vào ô lọc / ô tìm kiếm |
 | `Cmd+R` | `Ctrl+R` | Mọi màn hình | Kiểm tra hộp thư hiện tại (hoặc tất cả tài khoản đủ điều kiện) |
+| `Cmd+Shift+C` | `Ctrl+Shift+C` | Mailbox | Sao chép toàn bộ nội dung thư đang mở |
+| `Cmd+A`, `Cmd+C` | `Ctrl+A`, `Ctrl+C` | Nội dung thư | Chọn hết và sao chép vùng đang bôi (sau khi bấm vào nội dung) |
 | `Esc` | `Esc` | Mọi popup | Đóng lớp phủ trên cùng |
 | `↑` / `↓` | `↑` / `↓` | Bảng lệnh / Gợi ý tìm kiếm | Di chuyển lên / xuống giữa các kết quả |
 | `Enter` | `Enter` | Bảng lệnh / Gợi ý tìm kiếm | Thực thi mục đang chọn hoặc chạy tìm kiếm |
 | `Tab` | `Tab` | Gợi ý tìm kiếm / Chế độ Search Mail | Chấp nhận toán tử, địa chỉ, thư mục hoặc lịch sử đang chọn |
 | `/` | `/` | Bảng lệnh nhanh (ký tự đầu) | Chuyển thẳng sang chế độ tìm kiếm thư kèm autocomplete |
+
+## Rule và thông báo qua Telegram
+
+Bot do bạn tự tạo; ứng dụng chỉ gửi tin khi đang chạy.
+
+1. Trong Telegram, mở **@BotFather**, gõ `/newbot`, đặt tên rồi chép token.
+2. Mở bot vừa tạo và bấm **Start**. Muốn báo vào nhóm thì thêm bot vào nhóm và gửi `/start` trong nhóm.
+3. Lấy chat ID: mở `https://api.telegram.org/bot<token>/getUpdates` bằng trình duyệt, tìm `"chat":{"id": ...}` (ID nhóm bắt đầu bằng dấu `-`). Không chia sẻ URL này vì nó chứa token.
+4. Vào **Settings > Telegram alerts**, dán token và chat ID, bấm **Save**, bấm **Send test message**, rồi bật **Send rule alerts to Telegram**.
+5. Ở tab **Rules**, tạo rule mới hoặc thêm một mẫu có sẵn (**Case opened**, **Buyer message**, **Sale**), bấm **Test** để thử trên thư đã lưu, rồi bật rule.
+
+- Rule xét tiêu đề, người gửi, tên miền người gửi, người nhận và nội dung thư, ghép **ALL** (AND), **ANY** (OR) và **NOT** lồng nhiều cấp. Mẫu chỉ là điểm bắt đầu vì mỗi sàn có thể đổi câu chữ.
+- Rule xét thư vào Inbox và Junk nhận sau lúc bật. Thử rule không gửi gì.
+- Mỗi tin gồm tên rule, tài khoản nhận, người gửi, tiêu đề, giờ nhận và mặc định kèm trích đoạn tối đa 300 ký tự. Telegram lưu lại nội dung đó. Mã xác minh nhận dạng được sẽ bị che; tắt **Include an excerpt** nếu không muốn gửi nội dung thư.
+- **History** liệt kê tin đang chờ, đã gửi, lỗi và không rõ. Với tin không rõ, kiểm tra khung chat trước khi bấm **Send again**.
+
+## MCP cho ứng dụng AI
+
+Ứng dụng AI hỗ trợ MCP (stdio) có thể đọc hộp thư qua chương trình `outlook-mcp` đi kèm. Không có cổng mạng nào được mở, và Outlook Desktop phải đang chạy.
+
+1. Mở **Settings**, ở thẻ **MCP** chọn mức quyền: **Off** (mặc định), **Read only**, **Read and draft**, hoặc **Read, draft and send**.
+2. Bấm **Copy client config** rồi tự dán vào cấu hình của ứng dụng AI. Nếu chuyển thư mục cài đặt thì chép lại cấu hình.
+
+| Tool | Chức năng |
+| --- | --- |
+| `list_accounts` | Liệt kê tài khoản và trạng thái |
+| `search_messages` | Tìm thư đã lưu trên máy |
+| `read_message` | Đọc nội dung thư dạng văn bản |
+| `list_rules` | Liệt kê các rule đã cấu hình |
+| `create_reply_draft` | Tạo nháp trả lời trong ứng dụng, chưa gửi |
+| `send_reply` | Gửi nháp do MCP tạo (tối đa 10 lần mỗi giờ) |
+
+> **Cảnh báo**: thư có thể chứa mã OTP, link đặt lại mật khẩu, hoặc câu lệnh nhằm điều khiển AI. Ứng dụng AI đọc được có thể gửi nội dung đó cho nhà cung cấp mô hình. Chỉ bật khi bạn tin ứng dụng AI đó, và chỉ bật mức gửi khi chấp nhận rủi ro. Ứng dụng AI không đặt được người nhận: người nhận lấy từ thư gốc.
 
 ## Biên dịch từ mã nguồn
 
@@ -89,6 +133,7 @@ Tải bản dựng sẵn tại [GitHub Releases](https://github.com/thuongtin/ou
 - Rust toolchain (`rustup`, Rust 1.89+, edition `2024`)
 - **macOS**: macOS 14+ (Apple Silicon `arm64`)
 - **Windows**: Windows 10/11 x64 với MSVC Build Tools (Visual Studio C++ workload) và Windows SDK (chứa `fxc.exe` để biên dịch shader D3D11 cho bản release)
+- Để đóng gói kèm MCP: Node.js 22.13+ và Bun 1.3.9 (đặt biến `BUN` nếu dùng bản cài ở chỗ khác)
 
 ### Kiểm tra và chạy thử
 
@@ -121,7 +166,7 @@ cargo run --bin outlook-desktop -- --db /tmp/test-outlook.db --test-vault
   ```
 - **Windows** (PowerShell trên Windows):
   ```powershell
-  .\scripts\package-windows.ps1 -Version "0.2.0"
+  powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package-windows.ps1
   ```
 
 ## Kiến trúc mã nguồn
@@ -133,8 +178,12 @@ Xem chi tiết thiết kế tại [docs/DESIGN.md](docs/DESIGN.md).
 - `crates/outlook-auth`: OAuth2 Thunderbird (refresh không scope, loopback PKCE S256, Device Code Flow, phân loại `AADSTS`).
 - `crates/outlook-mail`: tầng giao thức kép Microsoft Graph và IMAP XOAUTH2, giải mã MIME và lọc HTML an toàn.
 - `crates/outlook-scheduler`: bộ giới hạn luồng đồng thời động, khóa chống trùng theo tài khoản, lịch kiểm tra định kỳ và backoff.
+- `crates/outlook-notify`: gửi thông báo của rule qua Telegram.
+- `crates/outlook-ipc`: kênh nội bộ giữa ứng dụng và chương trình MCP.
+- `mcp`: chương trình MCP `outlook-mcp` (TypeScript, đóng gói bằng Bun).
+- `vendor/gpui-base`: `gpui-base` 1.1.0 (Apache 2.0) kèm một bản vá, xem [PATCHES.md](vendor/gpui-base/PATCHES.md).
 - `crates/outlook-app`: giao diện native GPUI + `gpui-kit 1.1.0`, bảng lệnh nhanh, gợi ý tìm kiếm và thông báo hệ thống.
 
 ## Giấy phép
 
-Phát hành theo giấy phép [MIT](LICENSE).
+Phát hành theo giấy phép [MIT](LICENSE). Riêng `vendor/gpui-base` theo giấy phép [Apache 2.0](vendor/gpui-base/LICENSE-APACHE).

@@ -232,3 +232,11 @@ fn parse_list_mailbox_name_unescapes_quoted_strings() {
         Some("INBOX")
     );
 }
+
+#[test]
+fn the_junk_special_use_flag_is_read_from_the_list_flags_only() {
+    assert!(has_junk_attribute(
+        r#"* LIST (\HasNoChildren \Junk) "/" "Courrier indesirable""#
+    ));
+    assert!(!has_junk_attribute(r#"* LIST (\HasNoChildren) "/" "Junk""#));
+}

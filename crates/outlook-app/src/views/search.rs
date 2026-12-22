@@ -2,17 +2,19 @@ use gpui_kit::component::button::*;
 use gpui_kit::component::input::Input;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::scroll::ScrollableElement;
-use gpui_kit::component::tag::Tag;
 use gpui_kit::component::*;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use outlook_core::parse_search_query;
 
+use crate::feedback::Copied;
 use crate::keybindings::{
     AutocompleteAccept, AutocompleteClose, AutocompleteConfirm, AutocompleteSelectDown,
     AutocompleteSelectUp, CTX_SEARCH_AC, primary_mod_label,
 };
 use crate::state::OutlookAppView;
+use crate::ui;
+use crate::views::copy_button;
 use crate::views::format_relative_ts;
 use crate::views::search_autocomplete::{AutocompleteHost, render_autocomplete_panel};
 
@@ -24,14 +26,13 @@ pub fn render_search_view(
     let theme = cx.theme();
     let border = theme.border;
     let muted = theme.muted_foreground;
-    let secondary = theme.secondary;
 
     let selected = view
         .search_selected_id
         .and_then(|id| view.search_results.iter().find(|m| m.id == id))
         .cloned();
 
-    let mut list_col = div().v_flex().gap_2().p_4();
+    let mut list_col = div().v_flex().gap_1().p_2();
     if view.search_results.is_empty() {
         list_col = list_col.child(div().p_6().text_sm().text_color(muted).child(
             "No local FTS5 matches. Type a query and click 'Search Local' or 'Search Server'.",
@@ -41,22 +42,16 @@ pub fn render_search_view(
             let mid = msg.id;
             let is_sel = view.search_selected_id == Some(mid);
             let from_server = view.search_server_ids.contains(&mid);
-            let mut card = div()
+            let card = div()
                 .id(SharedString::from(format!("sr-{mid}")))
                 .v_flex()
                 .p_3()
                 .gap_1()
-                .rounded_lg()
-                .border_1()
-                .border_color(border)
-                .cursor_pointer()
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.search_selected_id = Some(mid);
                     cx.notify();
                 }));
-            if is_sel {
-                card = card.bg(secondary);
-            }
+            let mut card = ui::list_row(card, is_sel, cx);
             card = card
                 .child(
                     div()
@@ -70,9 +65,9 @@ pub fn render_search_view(
                                 .child(msg.account_email.clone()),
                         )
                         .child(if from_server {
-                            Tag::info().child("Server")
+                            ui::badge("Server", ui::palette(cx).busy)
                         } else {
-                            Tag::success().child("Local FTS5")
+                            ui::badge("Local FTS5", ui::palette(cx).idle)
                         }),
                 )
                 .child(
@@ -110,7 +105,7 @@ pub fn render_search_view(
                                 )),
                         )
                         .when_some(msg.otp_code.clone(), |el, otp| {
-                            el.child(Tag::warning().child(format!("OTP {otp}")))
+                            el.child(ui::code_chip(format!("OTP {otp}"), cx))
                         }),
                 );
             list_col = list_col.child(card);
@@ -135,43 +130,45 @@ pub fn render_search_view(
                 el.child(
                     div()
                         .h_flex()
+                        .flex_wrap()
                         .items_center()
                         .justify_between()
+                        .gap_2()
                         .p_3()
-                        .rounded_md()
-                        .bg(secondary)
-                        .border_1()
-                        .border_color(border)
-                        .child(div().text_base().font_bold().child(format!("OTP: {otp}")))
+                        .rounded_lg()
+                        .bg(ui::color(ui::palette(cx).code.fill))
                         .child(
-                            Button::new("sr-copy-otp")
-                                .primary()
-                                .small()
-                                .label("Copy OTP")
-                                .on_click(cx.listener(move |_, _, window, cx| {
+                            div()
+                                .text_base()
+                                .font_bold()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_color(ui::color(ui::palette(cx).code.text))
+                                .child(format!("OTP: {otp}")),
+                        )
+                        .child(
+                            copy_button(
+                                "sr-copy-otp",
+                                "Copy OTP",
+                                view.copy_feedback.is(Copied::SearchOtp(mid)),
+                            )
+                            .primary()
+                            .small()
+                            .min_w(px(112.))
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
                                     cx.write_to_clipboard(ClipboardItem::new_string(
                                         otp_copy.clone(),
                                     ));
-                                    window.push_notification(
-                                        Notification::success("OTP copied to clipboard"),
-                                        cx,
-                                    );
-                                })),
+                                    this.flash_copied(Copied::SearchOtp(mid), cx);
+                                },
+                            )),
                         ),
                 )
             })
-            .child(
-                div()
-                    .p_4()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(border)
-                    .text_sm()
-                    .child(msg.snippet.clone()),
-            )
+            .child(ui::panel(cx).text_sm().child(msg.snippet.clone()))
             .child(
                 Button::new("sr-open-mailbox")
-                    .outline()
+                    .secondary()
                     .small()
                     .label("Open in Mailbox View")
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -216,7 +213,7 @@ pub fn render_search_view(
             this.search_autocomplete.close();
             cx.notify();
         }))
-        .child(Input::new(&view.search_input));
+        .child(Input::new(&view.search_input).bg(ui::field_fill(cx)));
 
     if view.search_autocomplete.open {
         search_bar_wrap = search_bar_wrap.key_context(CTX_SEARCH_AC);
@@ -227,35 +224,18 @@ pub fn render_search_view(
         .size_full()
         .relative()
         .child(
-            div()
-                .h_flex()
-                .flex_shrink_0()
-                .items_center()
-                .justify_between()
-                .h(px(52.))
-                .px_5()
-                .border_b_1()
-                .border_color(border)
-                .child(div().text_base().font_semibold().child("Global Search"))
+            ui::page_header(cx)
+                .child(ui::page_title("Global Search"))
                 .child(
                     div()
                         .h_flex()
                         .items_center()
                         .gap_2()
-                        .child(
-                            div()
-                                .px_2()
-                                .py_0p5()
-                                .rounded_md()
-                                .bg(secondary)
-                                .text_xs()
-                                .text_color(muted)
-                                .child(latency_label),
-                        )
-                        .child(div().text_xs().text_color(muted).child(format!(
-                            "{} Focus · Tab Accept · Esc Close",
-                            primary_mod_label("F")
-                        ))),
+                        .child(ui::badge(latency_label, ui::palette(cx).idle))
+                        .child(ui::note(
+                            format!("{} Focus · Tab Accept · Esc Close", primary_mod_label("F")),
+                            cx,
+                        )),
                 ),
         )
         .child(
@@ -275,7 +255,7 @@ pub fn render_search_view(
                         .child(search_bar_wrap)
                         .child(
                             Button::new("sr-local-btn")
-                                .outline()
+                                .secondary()
                                 .small()
                                 .label("Search Local (FTS5)")
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -346,9 +326,9 @@ pub fn render_search_view(
                         .items_center()
                         .flex_wrap()
                         .gap_2()
-                        .child(
+                        .child(ui::toggle(
                             Button::new("sr-flt-otp")
-                                .xsmall()
+                                .small()
                                 .label(if view.search_otp_only {
                                     "OTP / High Priority: ON"
                                 } else {
@@ -359,10 +339,12 @@ pub fn render_search_view(
                                     this.run_timed_local_search(cx);
                                     cx.notify();
                                 })),
-                        )
-                        .child(
+                            view.search_otp_only,
+                            cx,
+                        ))
+                        .child(ui::toggle(
                             Button::new("sr-flt-unread")
-                                .xsmall()
+                                .small()
                                 .label(if view.search_unread_only {
                                     "Unread Only: ON"
                                 } else {
@@ -373,10 +355,12 @@ pub fn render_search_view(
                                     this.run_timed_local_search(cx);
                                     cx.notify();
                                 })),
-                        )
-                        .child(
+                            view.search_unread_only,
+                            cx,
+                        ))
+                        .child(ui::toggle(
                             Button::new("sr-flt-att")
-                                .xsmall()
+                                .small()
                                 .label(if view.search_has_attachments {
                                     "Has Attachments: ON"
                                 } else {
@@ -387,13 +371,14 @@ pub fn render_search_view(
                                     this.run_timed_local_search(cx);
                                     cx.notify();
                                 })),
-                        )
+                            view.search_has_attachments,
+                            cx,
+                        ))
                         .when(parsed_query.has_operators(), |el| {
-                            el.child(
-                                Tag::info()
-                                    .rounded_full()
-                                    .child(format!("Parsed: {}", parsed_query.render())),
-                            )
+                            el.child(ui::badge(
+                                format!("Parsed: {}", parsed_query.render()),
+                                ui::palette(cx).busy,
+                            ))
                         }),
                 ),
         )
@@ -432,7 +417,8 @@ pub fn render_search_view(
                 .absolute()
                 .top(px(102.))
                 .left(px(20.))
-                .w(px(640.))
+                .right(px(20.))
+                .max_w(px(640.))
                 .child(render_autocomplete_panel(
                     &view.search_autocomplete,
                     &view.search_ac_scroll,

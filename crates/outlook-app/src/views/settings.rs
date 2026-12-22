@@ -2,12 +2,16 @@ use gpui_kit::component::button::*;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::tag::Tag;
 use gpui_kit::component::*;
 use gpui_kit::*;
 use outlook_core::{ProtocolKind, THUNDERBIRD_CLIENT_ID};
 
+use crate::feedback::{Copied, error_toast};
 use crate::state::OutlookAppView;
+use crate::ui;
+use crate::views::copy_button;
+use crate::views::mcp_settings::mcp_card;
+use crate::views::telegram_settings::telegram_card;
 
 const INTERVAL_PRESETS: &[(u32, &str)] = &[
     (0, "Off"),
@@ -24,21 +28,20 @@ const THREAD_PRESETS: &[usize] = &[1, 4, 8, 16, 32, 64];
 const SYNC_TOP_PRESETS: &[usize] = &[10, 25, 50, 100];
 
 pub fn render_settings_view(
-    view: &OutlookAppView,
-    _window: &mut Window,
+    view: &mut OutlookAppView,
+    window: &mut Window,
     cx: &mut Context<OutlookAppView>,
 ) -> AnyElement {
-    let theme = cx.theme();
-    let border = theme.border;
-    let muted = theme.muted_foreground;
+    let chat_id = view.backend.telegram_status().chat_id;
+    view.telegram.sync_chat_id(&chat_id, window, cx);
 
-    let mut interval_row = div().h_flex().gap_1();
+    let mut interval_row = ui::segment_track(cx);
     for &(mins, label) in INTERVAL_PRESETS {
         let active = view.settings.check_interval_minutes == mins;
-        let mut b = Button::new(SharedString::from(format!("int-{mins}")))
-            .xsmall()
+        let b = Button::new(SharedString::from(format!("int-{mins}")))
+            .small()
             .label(label);
-        b = if active { b.primary() } else { b.outline() };
+        let b = ui::segment(b, active, cx);
         interval_row = interval_row.child(b.on_click(cx.listener(move |this, _, _, cx| {
             this.settings.check_interval_minutes = mins;
             this.backend.save_settings(&this.settings);
@@ -46,11 +49,11 @@ pub fn render_settings_view(
         })));
     }
 
-    let mut thread_row = div().h_flex().items_center().gap_1();
+    let mut thread_row = ui::segment_track(cx);
     thread_row = thread_row.child(
         Button::new("thr-minus")
-            .xsmall()
-            .outline()
+            .small()
+            .ghost()
             .label("-")
             .on_click(cx.listener(|this, _, _, cx| {
                 this.settings.max_concurrent_threads = this
@@ -65,10 +68,10 @@ pub fn render_settings_view(
     );
     for &n in THREAD_PRESETS {
         let active = view.settings.max_concurrent_threads == n;
-        let mut b = Button::new(SharedString::from(format!("thr-{n}")))
-            .xsmall()
+        let b = Button::new(SharedString::from(format!("thr-{n}")))
+            .small()
             .label(n.to_string());
-        b = if active { b.primary() } else { b.outline() };
+        let b = ui::segment(b, active, cx);
         thread_row = thread_row.child(b.on_click(cx.listener(move |this, _, _, cx| {
             this.settings.max_concurrent_threads = n;
             this.max_threads = n;
@@ -76,27 +79,23 @@ pub fn render_settings_view(
             cx.notify();
         })));
     }
-    thread_row = thread_row.child(
-        Button::new("thr-plus")
-            .xsmall()
-            .outline()
-            .label("+")
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.settings.max_concurrent_threads =
-                    (this.settings.max_concurrent_threads + 1).min(64);
-                this.max_threads = this.settings.max_concurrent_threads;
-                this.backend.save_settings(&this.settings);
-                cx.notify();
-            })),
-    );
+    thread_row = thread_row.child(Button::new("thr-plus").small().ghost().label("+").on_click(
+        cx.listener(|this, _, _, cx| {
+            this.settings.max_concurrent_threads =
+                (this.settings.max_concurrent_threads + 1).min(64);
+            this.max_threads = this.settings.max_concurrent_threads;
+            this.backend.save_settings(&this.settings);
+            cx.notify();
+        }),
+    ));
 
-    let mut top_row = div().h_flex().gap_1();
+    let mut top_row = ui::segment_track(cx);
     for &top in SYNC_TOP_PRESETS {
         let active = view.settings.sync_top == top;
-        let mut b = Button::new(SharedString::from(format!("top-{top}")))
-            .xsmall()
+        let b = Button::new(SharedString::from(format!("top-{top}")))
+            .small()
             .label(format!("Top {top}"));
-        b = if active { b.primary() } else { b.outline() };
+        let b = ui::segment(b, active, cx);
         top_row = top_row.child(b.on_click(cx.listener(move |this, _, _, cx| {
             this.settings.sync_top = top;
             this.backend.save_settings(&this.settings);
@@ -106,303 +105,220 @@ pub fn render_settings_view(
 
     let is_graph = view.settings.default_interactive_protocol != ProtocolKind::Imap;
 
+    let graph = ui::segment(
+        Button::new("proto-graph").small().label("Microsoft Graph"),
+        is_graph,
+        cx,
+    )
+    .on_click(cx.listener(|this, _, _, cx| {
+        this.settings.default_interactive_protocol = ProtocolKind::Graph;
+        this.backend.save_settings(&this.settings);
+        cx.notify();
+    }));
+    let imap = ui::segment(
+        Button::new("proto-imap").small().label("IMAP XOAUTH2"),
+        !is_graph,
+        cx,
+    )
+    .on_click(cx.listener(|this, _, _, cx| {
+        this.settings.default_interactive_protocol = ProtocolKind::Imap;
+        this.backend.save_settings(&this.settings);
+        cx.notify();
+    }));
+    let keepalive = Switch::new("sw-keepalive")
+        .checked(view.settings.daily_keepalive_enabled)
+        .label("Keep-Alive")
+        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+            this.settings.daily_keepalive_enabled = *checked;
+            this.backend.save_settings(&this.settings);
+            cx.notify();
+        }));
+    let export_csv = Button::new("btn-export-csv")
+        .secondary()
+        .small()
+        .label("Export Account CSV")
+        .on_click(cx.listener(|this, _, window, cx| {
+            match this.backend.export_accounts_csv() {
+                Ok(csv) => this.pick_then(
+                    window,
+                    cx,
+                    // Written here so the export still happens if the window
+                    // closes before the dialog does.
+                    |dialog| async move {
+                        let file = dialog
+                            .set_file_name("outlook-accounts-redacted.csv")
+                            .save_file()
+                            .await?;
+                        std::fs::write(file.path(), csv).ok()
+                    },
+                    |_, (), window, cx| {
+                        window
+                            .push_notification(Notification::success("Redacted CSV exported"), cx);
+                    },
+                ),
+                Err(e) => {
+                    window.push_notification(error_toast(e), cx);
+                }
+            }
+        }));
+    let diagnostics = copy_button(
+        "btn-copy-diag",
+        "Copy Diagnostics",
+        view.copy_feedback.is(Copied::Diagnostics),
+    )
+    .secondary()
+    .small()
+    .min_w(px(150.))
+    .on_click(cx.listener(
+        |this, _, window, cx| match this.backend.export_diagnostics() {
+            Ok(diag) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(diag));
+                this.flash_copied(Copied::Diagnostics, cx);
+            }
+            Err(e) => {
+                window.push_notification(error_toast(e), cx);
+            }
+        },
+    ));
+
+    let notifications = notifications_section(view, cx);
+    let telegram = telegram_card(view, cx).into_any_element();
+    let mcp = mcp_card(view, cx).into_any_element();
+    let sync = ui::section(
+        "Sync & Concurrency",
+        vec![
+            ui::setting_row(
+                "Periodic Check Interval",
+                "Automatically check enabled OK accounts on a staggered timer.",
+                interval_row,
+                cx,
+            ),
+            ui::setting_row(
+                format!(
+                    "Max Concurrent Threads (Current: {})",
+                    view.settings.max_concurrent_threads
+                ),
+                "Global semaphore cap for parallel account checks and server searches (1 to 64).",
+                thread_row,
+                cx,
+            ),
+            ui::setting_row(
+                "Messages Per Sync & Daily Token Keep-Alive",
+                "Fetch newest N messages per folder and refresh stale tokens every 24h.",
+                div()
+                    .h_flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_3()
+                    .child(top_row)
+                    .child(keepalive),
+                cx,
+            ),
+        ],
+        cx,
+    );
+    let oauth = ui::section(
+        "Thunderbird OAuth2 & Protocol",
+        vec![
+            ui::setting_row(
+                "Default Protocol for Interactive Sign-In",
+                "Imported tokens auto-detect Graph vs IMAP XOAUTH2 from granted scopes.",
+                ui::segment_track(cx).child(graph).child(imap),
+                cx,
+            ),
+            ui::setting_row(
+                "OAuth Public Client ID",
+                format!("{THUNDERBIRD_CLIENT_ID} (Mozilla Thunderbird)"),
+                ready_badge("PKCE S256 Ready", cx),
+                cx,
+            ),
+        ],
+        cx,
+    );
+    let security = ui::section(
+        "Security, Vault & Redacted Export",
+        vec![
+            ui::setting_row(
+                "Credential Vault",
+                view.backend.vault_label(),
+                ready_badge("AES-256-GCM Protected", cx),
+                cx,
+            ),
+            ui::setting_row(
+                "Redacted Export & Diagnostics",
+                "Exports never include refresh tokens, access tokens, or passwords.",
+                div()
+                    .h_flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(export_csv)
+                    .child(diagnostics),
+                cx,
+            ),
+        ],
+        cx,
+    );
+
     div()
         .v_flex()
         .size_full()
         .min_h_0()
         .overflow_hidden()
+        .child(ui::page_header(cx).child(ui::page_title("Settings")))
         .child(
             div()
-                .h_flex()
-                .flex_shrink_0()
-                .items_center()
-                .h(px(52.))
-                .px_5()
-                .border_b_1()
-                .border_color(border)
-                .child(div().text_base().font_semibold().child("Settings")),
-        )
-        .child(
-            div()
+                .relative()
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scrollbar()
+                .vertical_scrollbar(&view.settings_scroll)
                 .child(
                     div()
-                        .v_flex()
-                        .p_5()
-                        .gap_4()
-                        .child(notifications_card(view, border, muted, cx))
-                .child(
-                    // Card 1: Sync & Concurrency
-                    div()
-                        .v_flex()
-                        .p_4()
-                        .rounded_xl()
-                        .border_1()
-                        .border_color(border)
-                        .gap_4()
-                        .child(div().text_sm().font_semibold().child("Sync & Concurrency"))
+                        .id("settings-scroll")
+                        .size_full()
+                        .overflow_y_scroll()
+                        .track_scroll(&view.settings_scroll)
                         .child(
                             div()
-                                .h_flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .v_flex()
-                                        .child(div().text_sm().font_medium().child("Periodic Check Interval"))
-                                        .child(div().text_xs().text_color(muted).child(
-                                            "Automatically check enabled OK accounts on a staggered timer.",
-                                        )),
-                                )
-                                .child(interval_row),
-                        )
-                        .child(div().h(px(1.)).w_full().bg(border))
-                        .child(
-                            div()
-                                .h_flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .v_flex()
-                                        .child(div().text_sm().font_medium().child(format!(
-                                            "Max Concurrent Threads (Current: {})",
-                                            view.settings.max_concurrent_threads
-                                        )))
-                                        .child(div().text_xs().text_color(muted).child(
-                                            "Global semaphore cap for parallel account checks and server searches (1 to 64).",
-                                        )),
-                                )
-                                .child(thread_row),
-                        )
-                        .child(div().h(px(1.)).w_full().bg(border))
-                        .child(
-                            div()
-                                .h_flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .v_flex()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .child(
-                                            div()
-                                                .text_sm()
-                                                .font_medium()
-                                                .child("Messages Per Sync & Daily Token Keep-Alive"),
-                                        )
-                                        .child(div().text_xs().text_color(muted).child(
-                                            "Fetch newest N messages per folder and refresh stale tokens every 24h.",
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .h_flex()
-                                        .flex_shrink_0()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(top_row)
-                                        .child(
-                                            Switch::new("sw-keepalive")
-                                                .checked(view.settings.daily_keepalive_enabled)
-                                                .label("Keep-Alive")
-                                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                                    this.settings.daily_keepalive_enabled = *checked;
-                                                    this.backend.save_settings(&this.settings);
-                                                    cx.notify();
-                                                })),
-                                        ),
-                                ),
+                                .v_flex()
+                                .w_full()
+                                .max_w(px(820.))
+                                .p_5()
+                                .gap_5()
+                                .child(notifications)
+                                .child(telegram)
+                                .child(mcp)
+                                .child(sync)
+                                .child(oauth)
+                                .child(security),
                         ),
-                )
-                .child(
-                    // Card 2: OAuth & Protocol
-                    div()
-                        .v_flex()
-                        .p_4()
-                        .rounded_xl()
-                        .border_1()
-                        .border_color(border)
-                        .gap_4()
-                        .child(div().text_sm().font_semibold().child("Thunderbird OAuth2 & Protocol"))
-                        .child(
-                            div()
-                                .h_flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .v_flex()
-                                        .child(div().text_sm().font_medium().child("Default Protocol for Interactive Sign-In"))
-                                        .child(div().text_xs().text_color(muted).child(
-                                            "Imported tokens auto-detect Graph vs IMAP XOAUTH2 from granted scopes.",
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .h_flex()
-                                        .gap_1()
-                                        .child({
-                                            let b = Button::new("proto-graph")
-                                                .small()
-                                                .label("Microsoft Graph");
-                                            (if is_graph { b.primary() } else { b.outline() })
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.settings.default_interactive_protocol =
-                                                        ProtocolKind::Graph;
-                                                    this.backend.save_settings(&this.settings);
-                                                    cx.notify();
-                                                }))
-                                        })
-                                        .child({
-                                            let b = Button::new("proto-imap")
-                                                .small()
-                                                .label("IMAP XOAUTH2");
-                                            (if !is_graph { b.primary() } else { b.outline() })
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.settings.default_interactive_protocol =
-                                                        ProtocolKind::Imap;
-                                                    this.backend.save_settings(&this.settings);
-                                                    cx.notify();
-                                                }))
-                                        }),
-                                ),
-                        )
-                        .child(div().h(px(1.)).w_full().bg(border))
-                        .child(
-                            div()
-                                .h_flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .v_flex()
-                                        .child(div().text_sm().font_medium().child("OAuth Public Client ID"))
-                                        .child(div().text_xs().text_color(muted).child(format!(
-                                            "{THUNDERBIRD_CLIENT_ID} (Mozilla Thunderbird)"
-                                        ))),
-                                )
-                                .child(Tag::success().rounded_full().child("PKCE S256 Ready")),
-                        ),
-                )
-                .child(
-                    // Card 3: Security & Export
-                    div()
-                        .v_flex()
-                        .p_4()
-                        .rounded_xl()
-                        .border_1()
-                        .border_color(border)
-                        .gap_4()
-                        .child(div().text_sm().font_semibold().child("Security, Vault & Redacted Export"))
-                        .child(
-                            div()
-                                .h_flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .v_flex()
-                                        .child(div().text_sm().font_medium().child("Credential Vault"))
-                                        .child(div().text_xs().text_color(muted).child(
-                                            view.backend.vault_label(),
-                                        )),
-                                )
-                                .child(Tag::success().rounded_full().child("AES-256-GCM Protected")),
-                        )
-                        .child(div().h(px(1.)).w_full().bg(border))
-                        .child(
-                            div()
-                                .h_flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .v_flex()
-                                        .child(div().text_sm().font_medium().child("Redacted Export & Diagnostics"))
-                                        .child(div().text_xs().text_color(muted).child(
-                                            "Exports never include refresh tokens, access tokens, or passwords.",
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .h_flex()
-                                        .gap_2()
-                                        .child(
-                                            Button::new("btn-export-csv")
-                                                .outline()
-                                                .small()
-                                                .label("Export Account CSV")
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    match this.backend.export_accounts_csv() {
-                                                        Ok(csv) => {
-                                                            if let Some(path) = rfd::FileDialog::new()
-                                                                .set_file_name(
-                                                                    "outlook-accounts-redacted.csv",
-                                                                )
-                                                                .save_file()
-                                                                && std::fs::write(&path, csv).is_ok()
-                                                            {
-                                                                window.push_notification(
-                                                                    Notification::success(
-                                                                        "Redacted CSV exported",
-                                                                    ),
-                                                                    cx,
-                                                                );
-                                                            }
-                                                        }
-                                                        Err(e) => {
-                                                            window.push_notification(
-                                                                Notification::error(e),
-                                                                cx,
-                                                            );
-                                                        }
-                                                    }
-                                                })),
-                                        )
-                                        .child(
-                                            Button::new("btn-copy-diag")
-                                                .outline()
-                                                .small()
-                                                .label("Copy Diagnostics")
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    if let Ok(diag) = this.backend.export_diagnostics() {
-                                                        cx.write_to_clipboard(ClipboardItem::new_string(diag));
-                                                        window.push_notification(
-                                                            Notification::success("Redacted diagnostics copied"),
-                                                            cx,
-                                                        );
-                                                    }
-                                                })),
-                                        ),
-                                ),
-                        ),
-                ),
                 ),
         )
         .into_any_element()
 }
 
-fn notifications_card(
-    view: &OutlookAppView,
-    border: Hsla,
-    muted: Hsla,
-    cx: &mut Context<OutlookAppView>,
-) -> impl IntoElement {
+fn ready_badge(label: &'static str, cx: &App) -> Div {
+    let tone = ui::palette(cx).ok;
     div()
+        .px_1p5()
+        .py_0p5()
+        .rounded_md()
+        .bg(ui::color(tone.fill))
+        .text_xs()
+        .font_medium()
+        .text_color(ui::color(tone.text))
+        .child(label)
+}
+
+fn notifications_section(view: &OutlookAppView, cx: &mut Context<OutlookAppView>) -> Div {
+    let switches = div()
         .v_flex()
-        .p_4()
-        .rounded_xl()
-        .border_1()
-        .border_color(border)
         .gap_3()
-        .child(div().text_sm().font_semibold().child("Notifications"))
-        .child(div().text_xs().text_color(muted).child(
-            "Get system alerts while Outlook Desktop is running. Verification codes may appear on the lock screen.",
-        ))
+        .child(
+            div()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child("Get system alerts while Outlook Desktop is running. Verification codes may appear on the lock screen."),
+        )
         .child(
             Switch::new("sw-notifications")
                 .checked(view.settings.notifications_enabled)
@@ -437,14 +353,16 @@ fn notifications_card(
                 })),
         )
         .child(
-            div().child(
+            div().h_flex().child(
                 Button::new("btn-test-notification")
                     .small()
-                    .outline()
+                    .secondary()
                     .label("Send Test Notification")
                     .on_click(cx.listener(|this, _, _, _| {
                         this.backend.send_test_notification(this.settings.notify_sound);
                     })),
             ),
         )
+        .into_any_element();
+    ui::section("Notifications", vec![switches], cx)
 }

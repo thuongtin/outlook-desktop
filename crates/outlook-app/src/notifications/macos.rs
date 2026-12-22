@@ -75,9 +75,25 @@ impl Delegate {
 const OPTIONS: UNAuthorizationOptions =
     UNAuthorizationOptions::Alert.union(UNAuthorizationOptions::Sound);
 
-pub(super) fn authorize() {
+/// `macos_failure` for the pointers a completion handler receives.
+fn failure(granted: bool, error: *mut NSError, fallback: &'static str) -> Option<&'static str> {
+    // SAFETY: Notification Center passes nil or a valid NSError that outlives the handler.
+    let error = unsafe { error.as_ref() }.map(|e| (e.domain().to_string(), e.code()));
+    let error = error
+        .as_ref()
+        .map(|(domain, code)| (domain.as_str(), *code));
+    super::macos_failure(granted, error, fallback)
+}
+
+const PERMISSION_UNKNOWN: &str = "macOS could not check notification permission.";
+
+pub(super) fn authorize(report: impl Fn(Result<(), &'static str>) + Send + Sync + 'static) {
     DELEGATE.with(|_| {});
-    let complete = RcBlock::new(|_granted: Bool, _error: *mut NSError| {});
+    let complete = RcBlock::new(move |granted: Bool, error: *mut NSError| {
+        if let Some(message) = failure(granted.as_bool(), error, PERMISSION_UNKNOWN) {
+            report(Err(message));
+        }
+    });
     UNUserNotificationCenter::currentNotificationCenter()
         .requestAuthorizationWithOptions_completionHandler(OPTIONS, &complete);
 }
@@ -93,14 +109,9 @@ pub(super) fn send(
             DELEGATE.with(|_| {});
             let report = std::sync::Arc::new(report);
             let complete = RcBlock::new(move |granted: Bool, error: *mut NSError| {
-                if !error.is_null() {
-                    report(Err("macOS could not check notification permission."));
-                } else if granted.as_bool() {
-                    submit(&notice, sound, report.clone());
-                } else {
-                    report(Err(
-                        "Allow Outlook Desktop notifications in System Settings.",
-                    ));
+                match failure(granted.as_bool(), error, PERMISSION_UNKNOWN) {
+                    Some(message) => report(Err(message)),
+                    None => submit(&notice, sound, report.clone()),
                 }
             });
             UNUserNotificationCenter::currentNotificationCenter()
@@ -135,11 +146,9 @@ fn submit(
         None,
     );
     let complete = RcBlock::new(move |error: *mut NSError| {
-        report(if error.is_null() {
-            Ok(())
-        } else {
-            Err("macOS could not submit the notification. Check System Settings.")
-        });
+        // A submission has no `granted` flag: no error means it was accepted.
+        let fallback = "macOS could not submit the notification. Check System Settings.";
+        report(failure(true, error, fallback).map_or(Ok(()), Err));
     });
     UNUserNotificationCenter::currentNotificationCenter()
         .addNotificationRequest_withCompletionHandler(&request, Some(&complete));

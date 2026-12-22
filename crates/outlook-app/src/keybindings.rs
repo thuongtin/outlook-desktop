@@ -1,6 +1,7 @@
 use gpui_kit::*;
 
 pub const CTX_APP: &str = "OutlookApp";
+pub const CTX_COMPOSE: &str = "OutlookCompose";
 pub const CTX_PALETTE: &str = "OutlookPalette";
 pub const CTX_SEARCH_AC: &str = "OutlookSearchAutocomplete";
 
@@ -11,6 +12,9 @@ actions!(
         FocusSearchOrFilter,
         CheckCurrentAccount,
         DismissOverlay,
+        CopyAllMessage,
+        OpenReply,
+        CloseCompose,
         PaletteSelectUp,
         PaletteSelectDown,
         PaletteConfirm,
@@ -43,7 +47,20 @@ pub fn register_keybindings(cx: &mut App) {
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-r", CheckCurrentAccount, None),
         KeyBinding::new("escape", DismissOverlay, Some(CTX_APP)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-shift-c", CopyAllMessage, Some(CTX_APP)),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-shift-c", CopyAllMessage, Some(CTX_APP)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-shift-r", OpenReply, Some(CTX_APP)),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-shift-r", OpenReply, Some(CTX_APP)),
     ];
+
+    // Esc inside the reply panel closes it and keeps the draft.
+    for ctx in [CTX_COMPOSE, "OutlookCompose > Input"] {
+        bindings.push(KeyBinding::new("escape", CloseCompose, Some(ctx)));
+    }
 
     // Command palette keyboard navigation (works both on container and inside focused Input).
     for ctx in [CTX_PALETTE, "OutlookPalette > Input"] {
