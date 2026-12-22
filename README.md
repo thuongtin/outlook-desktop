@@ -13,7 +13,7 @@ Tải bản dựng sẵn tại [GitHub Releases](https://github.com/thuongtin/ou
 - Đối chiếu mã kiểm tra toàn vẹn bằng tệp `SHA256SUMS.txt` đi kèm bản phát hành:
   ```bash
   # macOS / Linux
-  shasum -a 256 -c SHA256SUMS.txt
+  shasum -a 256 --ignore-missing -c SHA256SUMS.txt
 
   # Windows PowerShell
   Get-FileHash .\Outlook-Desktop-v0.3.0-windows-x64.zip -Algorithm SHA256
