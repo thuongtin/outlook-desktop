@@ -9,14 +9,10 @@ use gpui_kit::*;
 
 use crate::state::OutlookAppView;
 
-/// Toasts sit bottom-left, inside the sidebar, above the status bar.
-const TOAST_WIDTH: f32 = 196.;
-const TOAST_LEFT: f32 = 8.;
-/// The 28px status bar plus a small gap.
-const TOAST_BOTTOM: f32 = 36.;
-
-/// Toasts stay inside the sidebar (212px) so they never cover working content.
-const _: () = assert!(TOAST_LEFT + TOAST_WIDTH <= 212.);
+/// Toasts float in the bottom-right corner: they never move the layout and
+/// leave the top bar free.
+const TOAST_WIDTH: f32 = 320.;
+const TOAST_MARGIN: f32 = 16.;
 
 const COPIED_FOR: Duration = Duration::from_millis(1600);
 
@@ -25,10 +21,10 @@ struct ErrorToast;
 /// Call once after `gpui_kit::init`.
 pub fn configure_toasts(cx: &mut App) {
     let settings = &mut Theme::global_mut(cx).notification;
-    settings.placement = Anchor::BottomLeft;
+    settings.placement = Anchor::BottomRight;
     settings.width = px(TOAST_WIDTH);
-    settings.margins.left = px(TOAST_LEFT);
-    settings.margins.bottom = px(TOAST_BOTTOM);
+    settings.margins.right = px(TOAST_MARGIN);
+    settings.margins.bottom = px(TOAST_MARGIN);
 }
 
 /// An error stays until it is closed; the same message is not stacked twice.

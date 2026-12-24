@@ -79,7 +79,8 @@ pub fn render(view: &OutlookAppView, cx: &mut Context<OutlookAppView>) -> Div {
     )
 }
 
-/// A button that applies one edit to the node at `path`.
+/// A button that applies one edit to the node at `path`. It has no variant, so
+/// it is outlined: groups alternate between grey and white fills.
 fn edit_button(
     path: &[usize],
     name: &str,
@@ -109,7 +110,6 @@ fn dropdown(
     let view = cx.entity().downgrade();
     Button::new(id)
         .small()
-        .secondary()
         .label(current)
         .icon(Icon::empty().path("icons/chevron-down.svg"))
         .dropdown_menu_with_anchor(Anchor::TopLeft, move |mut menu, _window, _cx| {
@@ -248,9 +248,8 @@ fn node_row(
                 (false, true) => p.limited,
                 (false, false) => p.busy,
             };
-            let toggle = edit_button(path, "any", any_label, TreeEdit::ToggleAny, cx)
-                .secondary()
-                .font_semibold();
+            let toggle =
+                edit_button(path, "any", any_label, TreeEdit::ToggleAny, cx).font_semibold();
             let mut group = div()
                 .v_flex()
                 .w_full()
@@ -262,7 +261,7 @@ fn node_row(
                 } else {
                     p.canvas
                 }))
-                .border_l(px(3.))
+                .border_l_2()
                 .border_color(ui::color(rail.text))
                 .child(
                     div()
@@ -289,7 +288,6 @@ fn node_row(
                         .gap_2()
                         .child(
                             edit_button(path, "add", "+ Condition", TreeEdit::AddCondition, cx)
-                                .secondary()
                                 .disabled(!tree.can_add_condition(path)),
                         )
                         .child(

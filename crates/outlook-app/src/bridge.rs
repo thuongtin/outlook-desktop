@@ -405,12 +405,6 @@ impl BackendHandle {
             .ok_or_else(|| "Account could not be loaded".to_owned())
     }
 
-    pub fn delete_account(&self, account_id: i64) {
-        self.cancel_login(account_id);
-        let _ = self.store.delete_account(account_id);
-        let _ = self.ui_tx.send(UiNotification::AccountsChanged);
-    }
-
     pub fn delete_accounts(&self, account_ids: &[i64]) {
         for &id in account_ids {
             self.cancel_login(id);

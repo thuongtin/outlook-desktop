@@ -16,7 +16,7 @@ pub struct Tone {
 pub struct Palette {
     /// Window content.
     pub canvas: u32,
-    /// Sidebar and table head.
+    /// Top bar, rail and account columns.
     pub chrome: u32,
     /// Grouped sections, set apart by fill instead of a border.
     pub surface: u32,
@@ -32,12 +32,14 @@ pub struct Palette {
     pub control_border: u32,
     pub text: u32,
     pub text_muted: u32,
-    /// The only action color: primary fill and focus ring.
+    /// The only action color: primary fill.
     pub accent: u32,
     pub accent_hover: u32,
     pub accent_active: u32,
     /// Accent used as text or icon.
     pub accent_text: u32,
+    /// Focus ring and the outline of a selected row.
+    pub ring: u32,
     /// Fill of whatever is selected: nav item, row, segment.
     pub selected: u32,
     pub ok: Tone,
@@ -52,101 +54,103 @@ pub struct Palette {
 
 pub const LIGHT: Palette = Palette {
     canvas: 0xFFFFFF,
-    chrome: 0xF3F4F6,
-    surface: 0xF6F7F9,
+    chrome: 0xEEF1F5,
+    surface: 0xE8ECF1,
     raised: 0xFFFFFF,
-    control: 0xECEEF2,
-    control_hover: 0xE3E6EB,
-    control_active: 0xD8DCE3,
-    border: 0xE3E5EA,
-    control_border: 0x848A95,
-    text: 0x1C1E22,
-    text_muted: 0x565C67,
-    accent: 0x0A66C2,
-    accent_hover: 0x0959AA,
-    accent_active: 0x084B90,
-    accent_text: 0x0A61B8,
-    selected: 0xE3EFFC,
+    control: 0xE8ECF1,
+    control_hover: 0xDFE4EA,
+    control_active: 0xD4DAE2,
+    border: 0xDDE2E9,
+    control_border: 0x77818F,
+    text: 0x171B22,
+    text_muted: 0x505A69,
+    accent: 0x1D5FC0,
+    accent_hover: 0x1A55AD,
+    accent_active: 0x174B99,
+    accent_text: 0x1556AD,
+    ring: 0x1D5FC0,
+    selected: 0xDBE8FB,
     ok: Tone {
-        text: 0x136534,
-        fill: 0xE1F3E8,
+        text: 0x0F6B39,
+        fill: 0xDDF1E5,
     },
     idle: Tone {
-        text: 0x50565F,
-        fill: 0xEAECF0,
+        text: 0x4F5969,
+        fill: 0xE8ECF1,
     },
     busy: Tone {
-        text: 0x0B5F73,
-        fill: 0xDDF0F5,
+        text: 0x0A5D72,
+        fill: 0xD8EEF4,
     },
     warn: Tone {
-        text: 0x854706,
-        fill: 0xFCEFD5,
+        text: 0x855000,
+        fill: 0xFBECD0,
     },
     danger: Tone {
-        text: 0xA81F15,
-        fill: 0xFDE8E6,
+        text: 0xA82016,
+        fill: 0xFDE6E4,
     },
     limited: Tone {
-        text: 0x5B2DB5,
-        fill: 0xEFE8FC,
+        text: 0x5B2FB3,
+        fill: 0xEDE6FB,
     },
     code: Tone {
-        text: 0x763B08,
-        fill: 0xFDEFC4,
+        text: 0x6F3F00,
+        fill: 0xFFEDC2,
     },
 };
 
 pub const DARK: Palette = Palette {
-    canvas: 0x1B1C20,
-    chrome: 0x222328,
-    surface: 0x232429,
-    raised: 0x27282E,
-    control: 0x2F3137,
-    control_hover: 0x383A42,
-    control_active: 0x42454E,
-    border: 0x34363D,
-    control_border: 0x767C88,
-    text: 0xECEDEF,
-    text_muted: 0xA8ADB7,
-    accent: 0x1F6FC5,
-    accent_hover: 0x1C66B6,
-    accent_active: 0x185A9F,
-    accent_text: 0x7FBBF8,
-    selected: 0x1E324C,
+    canvas: 0x101317,
+    chrome: 0x151920,
+    surface: 0x1B2028,
+    raised: 0x1B2028,
+    control: 0x1B2028,
+    control_hover: 0x232A35,
+    control_active: 0x2B3340,
+    border: 0x252B35,
+    control_border: 0x69778B,
+    text: 0xE8ECF2,
+    text_muted: 0x9AA5B5,
+    accent: 0x2467C9,
+    accent_hover: 0x1F5CB5,
+    accent_active: 0x1B50A0,
+    accent_text: 0x7DB5FF,
+    ring: 0x7DB5FF,
+    selected: 0x1F3047,
     ok: Tone {
-        text: 0x72D79C,
-        fill: 0x16321F,
+        text: 0x62D39A,
+        fill: 0x12301F,
     },
     idle: Tone {
-        text: 0xB9BEC7,
-        fill: 0x2F3137,
+        text: 0xA9B2C0,
+        fill: 0x232A35,
     },
     busy: Tone {
-        text: 0x66D1E6,
-        fill: 0x12323A,
+        text: 0x63CBE0,
+        fill: 0x0F2D36,
     },
     warn: Tone {
-        text: 0xF5C268,
-        fill: 0x392D15,
+        text: 0xF2BD5C,
+        fill: 0x33280F,
     },
     danger: Tone {
-        text: 0xFFA097,
-        fill: 0x422220,
+        text: 0xFF958A,
+        fill: 0x3A1E1D,
     },
     limited: Tone {
-        text: 0xC6ABFF,
-        fill: 0x2D2348,
+        text: 0xC2A8FF,
+        fill: 0x291F45,
     },
     code: Tone {
-        text: 0xFFD679,
-        fill: 0x3A2F12,
+        text: 0xFFCF70,
+        fill: 0x33290F,
     },
 };
 
 /// Corner radius of controls; sections and dialogs use [`RADIUS_LG`].
-pub const RADIUS: usize = 6;
-pub const RADIUS_LG: usize = 10;
+pub const RADIUS: usize = 7;
+pub const RADIUS_LG: usize = 12;
 
 pub fn color(hex: u32) -> Hsla {
     rgb(hex).into()
@@ -177,7 +181,7 @@ fn config(p: &Palette, mode: &str) -> ThemeConfig {
         ("foreground", p.text),
         ("border", p.border),
         ("input.border", p.control_border),
-        ("ring", p.accent),
+        ("ring", p.ring),
         ("caret", p.text),
         ("selection.background", p.selected),
         ("link", p.accent_text),
@@ -189,6 +193,14 @@ fn config(p: &Palette, mode: &str) -> ThemeConfig {
         ("primary.hover.background", p.accent_hover),
         ("primary.active.background", p.accent_active),
         ("primary.foreground", 0xFFFFFF),
+        // A button with no variant is the outlined one: canvas fill inside an
+        // `input.border` outline, so it stands off both canvas and surface.
+        // Use it for buttons that sit on a filled group, where the grey
+        // secondary fill would vanish.
+        ("button.background", p.canvas),
+        ("button.hover.background", p.control_hover),
+        ("button.active.background", p.control_active),
+        ("button.foreground", p.text),
         ("secondary.background", p.control),
         ("secondary.hover.background", p.control_hover),
         ("secondary.active.background", p.control_active),
@@ -200,21 +212,13 @@ fn config(p: &Palette, mode: &str) -> ThemeConfig {
         ("popover.foreground", p.text),
         ("switch.background", p.control_border),
         ("switch.thumb.background", 0xFFFFFF),
-        ("sidebar.background", p.chrome),
         ("tab.foreground", p.text_muted),
         ("tab.active.background", p.canvas),
         ("tab.active.foreground", p.text),
         ("tab_bar.segmented.background", p.control),
         ("list.active.background", p.selected),
-        ("list.active.border", p.accent),
+        ("list.active.border", p.ring),
         ("list.hover.background", p.control),
-        ("table.background", p.canvas),
-        ("table.head.background", p.canvas),
-        ("table.head.foreground", p.text_muted),
-        ("table.row.border", p.border),
-        ("table.hover.background", p.surface),
-        ("table.active.background", p.selected),
-        ("table.active.border", p.accent),
     ];
     let colors: serde_json::Map<String, serde_json::Value> = entries
         .iter()
@@ -279,8 +283,8 @@ mod tests {
             let boundaries = [
                 ("control border on canvas", p.control_border, p.canvas),
                 ("control border on surface", p.control_border, p.surface),
-                ("focus ring on canvas", p.accent, p.canvas),
-                ("focus ring on chrome", p.accent, p.chrome),
+                ("focus ring on canvas", p.ring, p.canvas),
+                ("focus ring on chrome", p.ring, p.chrome),
             ];
             for (name, fg, bg, min) in text
                 .into_iter()
@@ -290,6 +294,22 @@ mod tests {
                 let ratio = contrast(fg, bg);
                 println!("{mode} {name} #{fg:06X}/#{bg:06X} = {ratio:.2}");
                 assert!(ratio >= min, "{mode} {name}: {ratio:.2} < {min}");
+            }
+        }
+    }
+
+    /// The outlined button must be readable and keep its outline visible on
+    /// every fill a nested group can have, at rest and while pointed at.
+    #[::core::prelude::v1::test]
+    fn outlined_buttons_stand_off_every_group_fill() {
+        for (mode, p) in [("light", &LIGHT), ("dark", &DARK)] {
+            for fill in [p.canvas, p.control_hover, p.control_active] {
+                let ratio = contrast(p.text, fill);
+                assert!(ratio >= 4.5, "{mode} label on #{fill:06X}: {ratio:.2}");
+            }
+            for group in [p.canvas, p.surface] {
+                let ratio = contrast(p.control_border, group);
+                assert!(ratio >= 3.0, "{mode} outline on #{group:06X}: {ratio:.2}");
             }
         }
     }

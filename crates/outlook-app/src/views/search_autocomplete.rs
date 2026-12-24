@@ -177,6 +177,8 @@ pub fn render_autocomplete_panel(
         .justify_between()
         .px_3()
         .py_1p5()
+        // The dialog clips to a square, so the footer rounds itself.
+        .rounded_b(px(ui::theme::RADIUS_LG as f32 - 1.))
         .bg(chrome)
         .border_t_1()
         .border_color(border)

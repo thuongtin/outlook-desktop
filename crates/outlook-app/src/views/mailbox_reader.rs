@@ -11,10 +11,9 @@ use outlook_core::ReplyMode;
 use crate::feedback::Copied;
 use crate::keybindings::primary_mod_label;
 use crate::state::{BodyViewMode, OutlookAppView};
-use crate::ui;
 use crate::views::compose::render_compose;
 use crate::views::selectable_text::{full_copy_text, selectable_document, selectable_plain};
-use crate::views::{copy_button, format_relative_ts};
+use crate::views::{code_strip, copy_button, format_relative_ts};
 
 pub fn render_message_reader(
     view: &OutlookAppView,
@@ -25,11 +24,6 @@ pub fn render_message_reader(
     let border = theme.border;
     let muted = theme.muted_foreground;
     let secondary = theme.secondary;
-    let p = ui::palette(cx);
-    let accent_text = ui::color(p.accent_text);
-    let avatar_bg = ui::color(p.selected);
-    let code_tone = p.code;
-    let mono = theme.mono_font_family.clone();
     // Send is the primary action while a reply is open.
     let replying = view.compose.session.is_some();
 
@@ -143,7 +137,6 @@ pub fn render_message_reader(
     } else {
         detail.summary.sender_name.clone()
     };
-    let initials = sender_initials(&sender_display);
     let subject = if detail.summary.subject.is_empty() {
         "(No subject)".to_owned()
     } else {
@@ -162,213 +155,137 @@ pub fn render_message_reader(
         line
     };
 
-    // Structured Apple Mail header section
+    let actions = div()
+        .h_flex()
+        .flex_wrap()
+        .flex_shrink_0()
+        .items_center()
+        .min_h(px(46.))
+        .px(px(28.))
+        .py_1p5()
+        .gap_2()
+        .child(
+            Button::new("btn-reply")
+                .small()
+                .map(|b| if replying { b.secondary() } else { b.primary() })
+                .icon(Icon::empty().path("icons/reply.svg"))
+                .label("Reply")
+                .tooltip(primary_mod_label("Shift+R"))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.start_reply(ReplyMode::Reply, window, cx);
+                })),
+        )
+        .child(
+            Button::new("btn-reply-all")
+                .small()
+                .secondary()
+                .label("Reply all")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.start_reply(ReplyMode::ReplyAll, window, cx);
+                })),
+        )
+        .child(
+            copy_button(
+                "btn-copy-all",
+                "Copy all",
+                view.copy_feedback.is(Copied::Message(msg_id)),
+            )
+            .small()
+            .ghost()
+            .min_w(px(96.))
+            .tooltip(primary_mod_label("Shift+C"))
+            .disabled(!can_copy_all)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.copy_all_message(cx);
+            })),
+        )
+        .child(div().flex_1())
+        .child(
+            TabBar::new("body-mode-tabs")
+                .segmented()
+                .small()
+                .selected_index(mode_idx)
+                .on_click(cx.listener(|this, idx: &usize, _, cx| {
+                    this.body_view_mode = match *idx {
+                        1 => BodyViewMode::Plain,
+                        2 => BodyViewMode::Headers,
+                        _ => BodyViewMode::Rich,
+                    };
+                    cx.notify();
+                }))
+                .child(Tab::new().label("Rich"))
+                .child(Tab::new().label("Plain"))
+                .child(Tab::new().label("Headers")),
+        );
+
     let header_section = div()
         .v_flex()
         .w_full()
         .min_w_0()
-        .px_6()
-        .py_5()
-        .gap_4()
-        .border_b_1()
-        .border_color(border)
+        .px(px(28.))
+        .pt_3()
+        .gap_3()
         .child(
             div()
-                .h_flex()
-                .flex_wrap()
-                .items_start()
-                .justify_between()
-                .gap_3()
                 .min_w_0()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(260.))
-                        .text_lg()
-                        .font_semibold()
-                        .child(selectable_plain(
-                            SharedString::from(format!("msg-subject-{msg_id}")),
-                            subject,
-                        )),
-                )
-                .child(
-                    div()
-                        .h_flex()
-                        .flex_wrap()
-                        .min_w_0()
-                        .gap_2()
-                        .child(
-                            Button::new("btn-reply")
-                                .small()
-                                .map(|b| if replying { b.secondary() } else { b.primary() })
-                                .label("Reply")
-                                .tooltip(primary_mod_label("Shift+R"))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.start_reply(ReplyMode::Reply, window, cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("btn-reply-all")
-                                .small()
-                                .secondary()
-                                .label("Reply all")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.start_reply(ReplyMode::ReplyAll, window, cx);
-                                })),
-                        )
-                        .child(
-                            copy_button(
-                                "btn-copy-all",
-                                "Copy all",
-                                view.copy_feedback.is(Copied::Message(msg_id)),
-                            )
-                            .small()
-                            .ghost()
-                            .min_w(px(96.))
-                            .tooltip(primary_mod_label("Shift+C"))
-                            .disabled(!can_copy_all)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.copy_all_message(cx);
-                            })),
-                        )
-                        .child(
-                            TabBar::new("body-mode-tabs")
-                                .segmented()
-                                .small()
-                                .selected_index(mode_idx)
-                                .on_click(cx.listener(|this, idx: &usize, _, cx| {
-                                    this.body_view_mode = match *idx {
-                                        1 => BodyViewMode::Plain,
-                                        2 => BodyViewMode::Headers,
-                                        _ => BodyViewMode::Rich,
-                                    };
-                                    cx.notify();
-                                }))
-                                .child(Tab::new().label("Rich"))
-                                .child(Tab::new().label("Plain"))
-                                .child(Tab::new().label("Headers")),
-                        ),
-                ),
+                .text_size(px(23.))
+                .font_semibold()
+                .child(selectable_plain(
+                    SharedString::from(format!("msg-subject-{msg_id}")),
+                    subject,
+                )),
         )
         .child(
             div()
-                .h_flex()
-                .items_center()
-                .gap_3()
+                .v_flex()
                 .min_w_0()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .size(px(34.))
-                        .rounded_full()
-                        .flex_shrink_0()
-                        .bg(avatar_bg)
-                        .text_xs()
-                        .font_semibold()
-                        .text_color(accent_text)
-                        .child(initials),
-                )
-                .child(
-                    div()
-                        .v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .gap_0p5()
-                        .child(
-                            div()
-                                .h_flex()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .min_w_0()
-                                .child(div().flex_1().min_w_0().text_sm().font_semibold().child(
-                                    selectable_plain(
-                                        SharedString::from(format!("msg-sender-{msg_id}")),
-                                        sender_display,
-                                    ),
-                                ))
-                                .child(
-                                    div().flex_shrink_0().text_xs().text_color(muted).child(
-                                        format_relative_ts(Some(detail.summary.received_at)),
-                                    ),
-                                ),
-                        )
-                        .child(div().text_xs().text_color(muted).child(selectable_plain(
-                            SharedString::from(format!("msg-email-{msg_id}")),
-                            detail.summary.sender_email.clone(),
-                        )))
-                        .child(div().text_xs().text_color(muted).child(selectable_plain(
-                            SharedString::from(format!("msg-recipients-{msg_id}")),
-                            to_line,
-                        ))),
-                ),
-        );
-
-    let mut body_stack = div().v_flex().w_full().min_w_0().px_6().py_5().gap_4();
-
-    if let Some(otp) = &detail.summary.otp_code {
-        let otp_copy = otp.clone();
-        body_stack = body_stack.child(
-            div()
-                .h_flex()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .px_4()
-                .py_3()
-                .gap_3()
-                .rounded_lg()
-                .bg(ui::color(code_tone.fill))
+                .gap_0p5()
                 .child(
                     div()
                         .h_flex()
                         .items_center()
-                        .gap_3()
-                        .child(
-                            Icon::empty()
-                                .path("icons/shield-check.svg")
-                                .size_5()
-                                .text_color(ui::color(code_tone.text)),
-                        )
+                        .justify_between()
+                        .gap_2()
+                        .min_w_0()
+                        .child(div().flex_1().min_w_0().text_sm().font_semibold().child(
+                            selectable_plain(
+                                SharedString::from(format!("msg-sender-{msg_id}")),
+                                sender_display,
+                            ),
+                        ))
                         .child(
                             div()
-                                .v_flex()
-                                .gap_0p5()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_semibold()
-                                        .text_color(ui::color(code_tone.text))
-                                        .child("VERIFICATION CODE"),
-                                )
-                                .child(
-                                    div()
-                                        .text_2xl()
-                                        .font_bold()
-                                        .font_family(mono)
-                                        .text_color(ui::color(code_tone.text))
-                                        .child(otp.clone()),
-                                ),
+                                .flex_shrink_0()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(format_relative_ts(Some(detail.summary.received_at))),
                         ),
                 )
-                .child(
-                    copy_button(
-                        "btn-copy-otp",
-                        "Copy Code",
-                        view.copy_feedback.is(Copied::Otp(msg_id)),
-                    )
-                    .secondary()
-                    .small()
-                    .min_w(px(112.))
-                    .flex_shrink_0()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(otp_copy.clone()));
-                        this.flash_copied(Copied::Otp(msg_id), cx);
-                    })),
-                ),
+                .child(div().text_xs().text_color(muted).child(selectable_plain(
+                    SharedString::from(format!("msg-email-{msg_id}")),
+                    detail.summary.sender_email.clone(),
+                )))
+                .child(div().text_xs().text_color(muted).child(selectable_plain(
+                    SharedString::from(format!("msg-recipients-{msg_id}")),
+                    to_line,
+                ))),
         );
+
+    let mut body_stack = div().v_flex().w_full().min_w_0().px(px(28.)).py_4().gap_4();
+
+    if let Some(otp) = &detail.summary.otp_code {
+        let otp_copy = otp.clone();
+        let copy = copy_button(
+            "btn-copy-otp",
+            "Copy Code",
+            view.copy_feedback.is(Copied::Otp(msg_id)),
+        )
+        .primary()
+        .on_click(cx.listener(move |this, _, _, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(otp_copy.clone()));
+            this.flash_copied(Copied::Otp(msg_id), cx);
+        }));
+        body_stack = body_stack.child(code_strip(otp, copy, cx));
     }
 
     if detail.has_blocked_remote_images {
@@ -460,6 +377,7 @@ pub fn render_message_reader(
         .v_flex()
         .size_full()
         .min_h_0()
+        .child(actions)
         .child(message)
         .children(render_compose(view, window.viewport_size().height, cx))
         .into_any_element()
@@ -477,20 +395,4 @@ fn format_address_list(addrs: &[outlook_core::EmailAddress]) -> String {
         })
         .collect::<Vec<_>>()
         .join(", ")
-}
-
-fn sender_initials(name: &str) -> String {
-    let parts: Vec<&str> = name
-        .split(|c: char| c.is_whitespace() || c == '@' || c == '.' || c == '-' || c == '_')
-        .filter(|s| !s.is_empty())
-        .collect();
-    match parts.as_slice() {
-        [] => "?".into(),
-        [only] => only.chars().take(2).collect::<String>().to_uppercase(),
-        [first, second, ..] => {
-            let a = first.chars().next().unwrap_or('?');
-            let b = second.chars().next().unwrap_or('?');
-            format!("{a}{b}").to_uppercase()
-        }
-    }
 }

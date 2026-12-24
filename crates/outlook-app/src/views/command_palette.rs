@@ -81,8 +81,9 @@ pub fn render_command_palette(
                     .h_flex()
                     .items_center()
                     .justify_between()
+                    .h(px(44.))
+                    .flex_shrink_0()
                     .px_2p5()
-                    .py_2()
                     .gap_2p5()
                     .on_mouse_down(
                         MouseButton::Left,
@@ -165,6 +166,8 @@ pub fn render_command_palette(
                     .justify_between()
                     .px_3()
                     .py_2()
+                    // The dialog clips to a square, so the footer rounds itself.
+                    .rounded_b(px(ui::theme::RADIUS_LG as f32 - 1.))
                     .bg(chrome)
                     .border_t_1()
                     .border_color(border)
@@ -224,7 +227,8 @@ pub fn render_command_palette(
         .child(ui::keycap("ESC", cx));
     let dialog = ui::floating(cx);
 
-    div()
+    let top = view.overlay_top();
+    let layer = div()
         .id("command-palette-backdrop")
         .key_context(CTX_PALETTE)
         .on_action(cx.listener(|this, _: &PaletteSelectUp, _, cx| {
@@ -244,15 +248,11 @@ pub fn render_command_palette(
         .on_action(cx.listener(|this, _: &PaletteClose, window, cx| {
             this.close_command_palette(window, cx);
         }))
-        .absolute()
-        .inset_0()
-        // Nothing behind the overlay gets clicks, hover or scrolling.
-        .occlude()
-        .bg(ui::scrim())
         .flex()
         .items_start()
         .justify_center()
-        .pt(px(36.))
+        // Keeps the dialog where it was when the layer starts lower.
+        .pt((px(36.) - top).max(px(8.)))
         .pb(px(28.))
         .on_mouse_down(
             MouseButton::Left,
@@ -290,6 +290,7 @@ pub fn render_command_palette(
                         .child(esc),
                 )
                 .child(body),
-        )
-        .into_any_element()
+        );
+
+    ui::modal_layer(top, layer).into_any_element()
 }

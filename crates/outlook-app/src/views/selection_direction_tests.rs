@@ -16,6 +16,12 @@ use outlook_store::crypto::{InMemoryKeyProvider, VaultCrypto};
 
 use crate::bridge::BackendHandle;
 use crate::state::{LaunchOptions, NavTab, OutlookAppView};
+use crate::views::account_column::COLUMN_W;
+use crate::views::mailbox::{LIST_W, NARROW_LIST_W};
+
+/// What sits left of the reader on top of a 1024px window without the account
+/// column: the column itself and the wider message list.
+const SHIFT: f32 = COLUMN_W + LIST_W - NARROW_LIST_W;
 
 enum Body<'a> {
     Html(&'a str),
@@ -62,7 +68,9 @@ pub(super) fn open_app(
 /// layout.
 fn open_reader<'a>(cx: &'a mut TestAppContext, body: Body<'_>) -> &'a mut VisualTestContext {
     let (view, cx) = open_app(cx);
-    cx.simulate_resize(size(px(1024.), px(1200.)));
+    // Every x below is measured in a 1024px window and moved right by `SHIFT`,
+    // so the reader keeps the same width.
+    cx.simulate_resize(size(px(1024. + SHIFT), px(1200.)));
     cx.update(|_, cx| {
         view.update(cx, |view, cx| {
             let id = view.messages.first().unwrap().id;
@@ -102,7 +110,7 @@ fn drag_copy(
     clicks: usize,
 ) -> String {
     // A plain click elsewhere drops the previous selection.
-    cx.simulate_click(point(px(1000.), px(1190.)), Modifiers::default());
+    cx.simulate_click(point(px(1000. + SHIFT), px(1190.)), Modifiers::default());
     cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
     draw(cx);
     for click_count in 1..=clicks {
@@ -152,7 +160,7 @@ fn assert_symmetric(
 ) -> Vec<String> {
     let mut points: Vec<Point<Pixels>> = columns
         .iter()
-        .flat_map(|&x| rows.iter().map(move |&y| point(px(x), px(y))))
+        .flat_map(|&x| rows.iter().map(move |&y| point(px(x + SHIFT), px(y))))
         .collect();
     if clicks > 1 {
         // Keep the points that are inside a word. Between two words a double
@@ -214,19 +222,19 @@ const PLAIN: &str = "Xin chào, đây là thư thử nghiệm 🎉\n\n\
 Xem https://example.com/docs nhé.\n\nKết thư";
 
 /// Left margin, mid line and past the end of a line.
-const HTML_COLUMNS: [f32; 3] = [545., 610., 900.];
+const HTML_COLUMNS: [f32; 3] = [388., 450., 900.];
 /// A textarea only selects when the drag starts inside it, so no margin here.
-const PLAIN_COLUMNS: [f32; 3] = [560., 610., 900.];
+const PLAIN_COLUMNS: [f32; 3] = [400., 450., 900.];
 /// Rows from the message header down to the blank space below a short body.
-const HTML_ROWS: [f32; 7] = [330., 385., 420., 440., 495., 560., 640.];
+const HTML_ROWS: [f32; 7] = [230., 285., 320., 340., 395., 460., 540.];
 /// Rows inside the plain text view.
-const PLAIN_ROWS: [f32; 7] = [345., 385., 420., 440., 495., 560., 640.];
+const PLAIN_ROWS: [f32; 7] = [245., 285., 320., 340., 395., 460., 540.];
 
 /// A double or triple click needs a word under it, so these points all sit
 /// inside a block of long lines that wrap. The words are ASCII because the test
 /// text system counts glyph positions in characters, not bytes.
-const WORD_COLUMNS: [f32; 3] = [620., 700., 780.];
-const WORD_ROWS: [f32; 4] = [375., 415., 455., 495.];
+const WORD_COLUMNS: [f32; 3] = [465., 545., 625.];
+const WORD_ROWS: [f32; 4] = [275., 315., 355., 395.];
 const SENTENCE: &str = "alpha bravo charlie delta echo foxtrot golf hotel india juliett \
 kilo lima mike november oscar papa quebec romeo sierra tango uniform victor whiskey";
 

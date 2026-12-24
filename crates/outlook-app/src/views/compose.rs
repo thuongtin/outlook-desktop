@@ -400,7 +400,7 @@ pub fn render_compose(
         .flex_shrink_0()
         .items_center()
         .justify_between()
-        .px_6()
+        .px(px(28.))
         .pt_3()
         .child(div().text_sm().font_semibold().child(title))
         .child(
@@ -419,9 +419,9 @@ pub fn render_compose(
         .id("compose-fields")
         .min_h(px(36.))
         .overflow_y_scroll()
-        .px_6()
+        .px(px(28.))
         .child(header);
-    let editor = div().flex_shrink_0().px_6().child(
+    let editor = div().flex_shrink_0().px(px(28.)).child(
         Textarea::new(&session.input)
             .readonly(!row.state.is_editable() || session.busy)
             .aria_label("Reply text")
@@ -433,7 +433,7 @@ pub fn render_compose(
             .id("compose-quote")
             .min_h(px(40.))
             .overflow_y_scroll()
-            .mx_6()
+            .mx(px(28.))
             .p_3()
             .rounded_md()
             .bg(secondary)
@@ -446,7 +446,7 @@ pub fn render_compose(
     });
 
     // Status and actions stay in view; only the message fields scroll in a short window.
-    let mut footer = div().v_flex().flex_shrink_0().px_6().pb_3().gap_2();
+    let mut footer = div().v_flex().flex_shrink_0().px(px(28.)).pb_3().gap_2();
     let mut lines = Vec::new();
     if !view.backend.replies().can_send() {
         lines.push(status(Tone::Warning, SECOND_INSTANCE));
@@ -486,7 +486,20 @@ pub fn render_compose(
                 })
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_compose_quote(cx))),
         );
-        footer = footer.child(div().h_flex().flex_wrap().gap_2().children(buttons));
+        let hint = format!(
+            "{} to send · Esc keeps the draft",
+            primary_mod_label("Enter")
+        );
+        footer = footer.child(
+            div()
+                .h_flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .children(buttons)
+                .child(div().flex_1())
+                .child(ui::note(hint, cx)),
+        );
     }
 
     Some(

@@ -16,7 +16,7 @@ cd "${ROOT_DIR}"
 
 # The workspace version in Cargo.toml is the release version. CFBundleVersion goes up by one per release.
 VERSION="$(sed -n '/^\[workspace\.package\]/,/^\[workspace\.dependencies\]/s/^version = "\(.*\)"/\1/p' Cargo.toml)"
-BUILD_NUMBER=4
+BUILD_NUMBER=5
 if [ -z "${VERSION}" ]; then
   echo "ERROR: no workspace version found in Cargo.toml" >&2
   exit 1

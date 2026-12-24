@@ -4,7 +4,6 @@ pub mod theme;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, StyledExt as _};
-use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use outlook_core::AccountStatus;
 
@@ -29,44 +28,6 @@ pub fn status_dot(status: AccountStatus, cx: &App) -> Div {
         .rounded_full()
         .flex_shrink_0()
         .bg(color(status_tone(status, cx).text))
-}
-
-#[derive(IntoElement)]
-pub struct StatusBadge(pub AccountStatus);
-
-impl RenderOnce for StatusBadge {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let tone = status_tone(self.0, cx);
-        div()
-            .flex_shrink_0()
-            .px_1p5()
-            .py_0p5()
-            .rounded(px(theme::RADIUS as f32))
-            .bg(color(tone.fill))
-            .text_xs()
-            .font_medium()
-            .text_color(color(tone.text))
-            .child(self.0.label())
-    }
-}
-
-/// A count next to a label. Filled with the accent only for unread mail.
-pub fn count_pill(count: impl ToString, unread: bool, cx: &App) -> Div {
-    let p = palette(cx);
-    let (fill, text) = if unread {
-        (p.accent, 0xFFFFFF)
-    } else {
-        (p.control, p.text_muted)
-    };
-    div()
-        .flex_shrink_0()
-        .px_1p5()
-        .rounded_full()
-        .bg(color(fill))
-        .text_xs()
-        .font_semibold()
-        .text_color(color(text))
-        .child(count.to_string())
 }
 
 /// A verification code. Monospaced, so digits line up and do not get mistaken.
@@ -119,7 +80,7 @@ pub fn segment_track(cx: &App) -> Div {
         .border_color(color(p.border))
 }
 
-/// The 52px bar at the top of a screen.
+/// The 58px bar at the top of a screen.
 pub fn page_header(cx: &App) -> Div {
     div()
         .h_flex()
@@ -127,7 +88,7 @@ pub fn page_header(cx: &App) -> Div {
         .items_center()
         .justify_between()
         .gap_3()
-        .h(px(52.))
+        .h(px(58.))
         .px_5()
         .border_b_1()
         .border_color(cx.theme().border)
@@ -137,30 +98,27 @@ pub fn page_title(title: impl Into<SharedString>) -> Div {
     div().text_base().font_semibold().child(title.into())
 }
 
-/// A titled group of rows on a filled surface.
+/// A titled group of rows separated by hairlines.
 pub fn section(title: &'static str, rows: Vec<AnyElement>, cx: &App) -> Div {
     let border = cx.theme().border;
-    let mut group = div()
-        .v_flex()
-        .w_full()
-        .px_4()
-        .rounded(px(theme::RADIUS_LG as f32))
-        .bg(color(palette(cx).surface));
-    for (index, row) in rows.into_iter().enumerate() {
+    let mut group = div().v_flex().w_full().border_t_1().border_color(border);
+    for row in rows {
         group = group.child(
             div()
                 .py_3()
                 .w_full()
                 .min_w_0()
-                .when(index > 0, |el| el.border_t_1().border_color(border))
+                .border_b_1()
+                .border_color(border)
                 .child(row),
         );
     }
     div()
         .v_flex()
+        .flex_shrink_0()
         .w_full()
         .gap_2()
-        .child(div().px_1().text_sm().font_semibold().child(title))
+        .child(div().text_base().font_semibold().child(title))
         .child(group)
 }
 
@@ -248,6 +206,26 @@ pub fn list_row(row: Stateful<Div>, selected: bool, cx: &App) -> Stateful<Div> {
 /// Dims the window behind a dialog.
 pub fn scrim() -> Hsla {
     hsla(0.0, 0.0, 0.04, 0.45)
+}
+
+/// A dialog layer over the window. The scrim dims all of it; `layer` holds the
+/// dialog and takes the mouse from `top` down. A title bar above `top` stays
+/// usable: Windows asks which window control is under the pointer, and gets no
+/// answer through a layer that blocks the mouse.
+pub fn modal_layer<E>(top: Pixels, layer: E) -> Div
+where
+    E: Styled + InteractiveElement + IntoElement,
+{
+    div().absolute().inset_0().bg(scrim()).child(
+        layer
+            .absolute()
+            .top(top)
+            .left_0()
+            .right_0()
+            .bottom_0()
+            // Nothing behind the layer gets clicks, hover or scrolling.
+            .occlude(),
+    )
 }
 
 /// The surface of a dialog or floating panel.

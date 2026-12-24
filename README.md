@@ -6,8 +6,8 @@
 
 Tải bản dựng sẵn tại [GitHub Releases](https://github.com/thuongtin/outlook-desktop/releases):
 
-- **macOS (Apple Silicon arm64)**: `Outlook-Desktop-v0.3.0-macos-arm64.dmg` (đã ký mã và công chứng Apple). Mở tệp `.dmg` và kéo **Outlook Desktop.app** vào thư mục **Applications**.
-- **Windows (x64)**: `Outlook-Desktop-v0.3.0-windows-x64.zip` (chưa ký mã số / unsigned). Giải nén toàn bộ vào một thư mục cố định và chạy `outlook-desktop.exe`; giữ `outlook-mcp.exe` nằm cùng thư mục.
+- **macOS (Apple Silicon arm64)**: `Outlook-Desktop-v0.4.0-macos-arm64.dmg` (đã ký mã và công chứng Apple). Mở tệp `.dmg` và kéo **Outlook Desktop.app** vào thư mục **Applications**.
+- **Windows (x64)**: `Outlook-Desktop-v0.4.0-windows-x64.zip` (chưa ký mã số / unsigned). Giải nén toàn bộ vào một thư mục cố định và chạy `outlook-desktop.exe`; giữ `outlook-mcp.exe` nằm cùng thư mục.
   - **Lưu ý Windows SmartScreen**: Do bản Windows chưa có chứng chỉ ký mã thương mại, Windows Defender SmartScreen có thể hiển thị cảnh báo "Windows protected your PC" khi mở lần đầu. Bấm **More info** rồi chọn **Run anyway** để chạy ứng dụng.
   - **Thông báo trên Windows**: Ứng dụng dùng WinRT Toast với AppUserModelID `ThuongTin.OutlookDesktop`. Khi chạy tệp `.exe` rời chưa cài đặt, Windows có thể không hiển thị toast cho đến khi tạo lối tắt (shortcut) trong Start Menu có gắn AppUserModelID `ThuongTin.OutlookDesktop` (xem hướng dẫn chi tiết trong tệp `README.txt` đi kèm gói `.zip` hoặc mục Thông báo hệ thống bên dưới).
 - Đối chiếu mã kiểm tra toàn vẹn bằng tệp `SHA256SUMS.txt` đi kèm bản phát hành:
@@ -16,12 +16,12 @@ Tải bản dựng sẵn tại [GitHub Releases](https://github.com/thuongtin/ou
   shasum -a 256 --ignore-missing -c SHA256SUMS.txt
 
   # Windows PowerShell
-  Get-FileHash .\Outlook-Desktop-v0.3.0-windows-x64.zip -Algorithm SHA256
+  Get-FileHash .\Outlook-Desktop-v0.4.0-windows-x64.zip -Algorithm SHA256
   ```
 
 ## Ảnh chụp màn hình
 
-| Quản lý tài khoản (DataTable ảo hóa + chọn nhiều dòng) | Nhập danh sách tài khoản |
+| Quản lý tài khoản (nhóm cần xử lý và nhóm đang ổn) | Nhập danh sách tài khoản |
 | --- | --- |
 | ![Accounts](docs/screenshots/01-accounts.png) | ![Import](docs/screenshots/02-import-dialog.png) |
 
@@ -43,7 +43,7 @@ Tải bản dựng sẵn tại [GitHub Releases](https://github.com/thuongtin/ou
 
 ## Tính năng chính
 
-- **Quản lý hàng chục nghìn tài khoản mượt mà**: bảng tài khoản ảo hóa (`gpui-kit` `DataTable`) hỗ trợ chọn nhiều dòng, sắp xếp theo cột, menu ngữ cảnh chuột phải, thao tác hàng loạt (Check / Sign Out / Delete) và 7 trạng thái đăng nhập (`Not logged in`, `Logging in`, `OK`, `Token expired`, `Locked / Verify`, `Rate limited`, `Error`).
+- **Quản lý hàng chục nghìn tài khoản mượt mà**: danh sách ảo hóa tách nhóm cần xử lý và nhóm đang ổn, hỗ trợ chọn nhiều dòng bằng chuột hoặc bàn phím, menu **Sort**, menu ngữ cảnh chuột phải, xác nhận trước khi xóa, thao tác hàng loạt (Check / Sign Out / Delete) và 7 trạng thái đăng nhập (`Not logged in`, `Logging in`, `OK`, `Token expired`, `Locked / Verify`, `Rate limited`, `Error`).
 - **Nhập danh sách linh hoạt (có token và chưa có token)**:
   - Hỗ trợ định dạng có sẵn refresh token (`email|password|refresh_token|client_id|alias` và các biến thể 4, 3, 2 cột) cùng thư mục nạp đè token đã xoay vòng `tokens/<email>.json`.
   - Hỗ trợ định dạng chưa có token (`email`, `email|password`, `email:password`): nạp ở trạng thái `Not logged in`, sau đó bấm **Sign in** (trình duyệt hệ thống với PKCE S256 qua loopback `127.0.0.1:<port>`) hoặc **Device** (Device Code Flow).
@@ -82,11 +82,16 @@ Tải bản dựng sẵn tại [GitHub Releases](https://github.com/thuongtin/ou
 
 | Phím tắt (macOS) | Phím tắt (Windows / Linux) | Phạm vi | Chức năng |
 | --- | --- | --- | --- |
+| `Cmd+Q` | (không gán) | Mọi màn hình | Thoát ứng dụng (cũng có trong menu **Outlook Desktop**). Thư đang soạn được lưu; nút đỏ chỉ đóng cửa sổ, không thoát ứng dụng |
 | `Cmd+K` | `Ctrl+K` | Mọi màn hình | Mở / đóng Bảng lệnh nhanh |
 | `Cmd+F` | `Ctrl+F` | Mọi màn hình | Trỏ nhanh vào ô lọc / ô tìm kiếm |
 | `Cmd+R` | `Ctrl+R` | Mọi màn hình | Kiểm tra hộp thư hiện tại (hoặc tất cả tài khoản đủ điều kiện) |
+| `Cmd+Shift+R` | `Ctrl+Shift+R` | Mailbox | Mở khung trả lời thư đang đọc |
 | `Cmd+Shift+C` | `Ctrl+Shift+C` | Mailbox | Sao chép toàn bộ nội dung thư đang mở |
 | `Cmd+A`, `Cmd+C` | `Ctrl+A`, `Ctrl+C` | Nội dung thư | Chọn hết và sao chép vùng đang bôi (sau khi bấm vào nội dung) |
+| `↑` / `↓`, `Shift+↑` / `Shift+↓` | `↑` / `↓`, `Shift+↑` / `Shift+↓` | Accounts | Chọn tài khoản / chọn nhiều tài khoản liền nhau |
+| `Cmd+A` | `Ctrl+A` | Accounts | Chọn tất cả tài khoản |
+| `Enter`, `Cmd+Enter` | `Enter`, `Ctrl+Enter` | Accounts | Chạy thao tác chính / mở hộp thư của tài khoản |
 | `Esc` | `Esc` | Mọi popup | Đóng lớp phủ trên cùng |
 | `↑` / `↓` | `↑` / `↓` | Bảng lệnh / Gợi ý tìm kiếm | Di chuyển lên / xuống giữa các kết quả |
 | `Enter` | `Enter` | Bảng lệnh / Gợi ý tìm kiếm | Thực thi mục đang chọn hoặc chạy tìm kiếm |

@@ -5499,7 +5499,7 @@ dependencies = [
 
 [[package]]
 name = "outlook-app"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5530,7 +5530,7 @@ dependencies = [
 
 [[package]]
 name = "outlook-auth"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "base64 0.22.1",
  "getrandom 0.3.4",
@@ -5550,7 +5550,7 @@ dependencies = [
 
 [[package]]
 name = "outlook-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "proptest",
@@ -5565,7 +5565,7 @@ dependencies = [
 
 [[package]]
 name = "outlook-ipc"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -5584,7 +5584,7 @@ dependencies = [
 
 [[package]]
 name = "outlook-mail"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "ammonia",
  "async-trait",
@@ -5610,7 +5610,7 @@ dependencies = [
 
 [[package]]
 name = "outlook-notify"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "outlook-core",
@@ -5627,7 +5627,7 @@ dependencies = [
 
 [[package]]
 name = "outlook-scheduler"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "outlook-auth",
@@ -5647,7 +5647,7 @@ dependencies = [
 
 [[package]]
 name = "outlook-store"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",

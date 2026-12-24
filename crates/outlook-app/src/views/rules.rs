@@ -83,7 +83,7 @@ pub fn render_rules_view(
                         .size_full()
                         .overflow_y_scroll()
                         .track_scroll(&view.rules.scroll)
-                        .child(body.p_5().gap_3()),
+                        .child(body.px_6().py_4().gap_3().max_w(px(920.))),
                 ),
         )
         .into_any_element()
@@ -203,40 +203,48 @@ fn rule_card(view: &OutlookAppView, row: &RuleRow, cx: &mut Context<OutlookAppVi
                 )))
         };
 
-    let mut card = ui::panel(cx)
+    // Switch on the left, everything about the rule beside it, hairline below.
+    let mut text = div()
+        .v_flex()
+        .flex_1()
+        .min_w_0()
+        .gap_1p5()
         .child(
             div()
                 .h_flex()
-                .items_center()
-                .justify_between()
+                .flex_wrap()
                 .gap_2()
-                .child(
-                    div()
-                        .h_flex()
-                        .gap_2()
-                        .items_center()
-                        .child(div().text_sm().font_semibold().child(row.rule.name.clone()))
-                        .child(counts),
-                )
-                .child(
-                    Switch::new(SharedString::from(format!("rule-{id}-on")))
-                        .checked(row.rule.enabled)
-                        .label(if row.rule.enabled { "On" } else { "Off" })
-                        .on_click(cx.listener(move |this, checked: &bool, window, cx| {
-                            this.rules_set_enabled(id, *checked, window, cx);
-                        })),
-                ),
+                .items_center()
+                .child(div().text_sm().font_semibold().child(row.rule.name.clone()))
+                .child(counts),
         )
         .child(ui::note(row.summary.clone(), cx));
     if let Some(error) = &row.error {
-        card = card.child(
+        text = text.child(
             div()
                 .text_xs()
                 .text_color(cx.theme().danger)
                 .child(format!("Not running: {error}")),
         );
     }
-    card.child(actions)
+    div()
+        .h_flex()
+        .items_start()
+        .gap_3()
+        .py_3()
+        .border_b_1()
+        .border_color(cx.theme().border)
+        .child(
+            div().w(px(68.)).flex_shrink_0().child(
+                Switch::new(SharedString::from(format!("rule-{id}-on")))
+                    .checked(row.rule.enabled)
+                    .label(if row.rule.enabled { "On" } else { "Off" })
+                    .on_click(cx.listener(move |this, checked: &bool, window, cx| {
+                        this.rules_set_enabled(id, *checked, window, cx);
+                    })),
+            ),
+        )
+        .child(text.child(actions))
 }
 
 fn template_card(view: &OutlookAppView, cx: &mut Context<OutlookAppView>) -> Div {
@@ -335,7 +343,12 @@ fn history(snapshot: &RulesSnapshot, cx: &mut Context<OutlookAppView>) -> Div {
             detail = format!("{detail} | {code}");
         }
         body = body.child(
-            ui::panel(cx)
+            div()
+                .v_flex()
+                .gap_1()
+                .py_3()
+                .border_b_1()
+                .border_color(cx.theme().border)
                 .child(top)
                 .child(div().text_sm().child(line("Subject: ")))
                 .child(ui::note(line("From: "), cx))

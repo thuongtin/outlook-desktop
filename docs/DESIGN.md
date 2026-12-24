@@ -1,7 +1,7 @@
 # Outlook Desktop (GPUI + gpui-kit) Design Document
 
 Date: 2026-12-21
-Status: Implemented. This document covers the design up to v0.2.x; for replies, alert rules, Telegram and MCP added in v0.3.0, see the README.
+Status: Implemented. This document covers the design up to v0.2.x; for replies, alert rules, Telegram and MCP added in v0.3.0, and for the redesigned interface in v0.4.0, see the README.
 Target Platform: macOS (Apple Silicon arm64, native desktop binary)
 Location: Standalone Cargo workspace
 

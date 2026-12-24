@@ -3,6 +3,7 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::*;
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use outlook_core::{ProtocolKind, THUNDERBIRD_CLIENT_ID};
 
@@ -22,6 +23,18 @@ const INTERVAL_PRESETS: &[(u32, &str)] = &[
     (15, "15m"),
     (30, "30m"),
     (60, "60m"),
+];
+
+/// Below this window width the section list is dropped.
+const SECTION_NAV_FROM: f32 = 900.;
+/// In the order the sections are laid out.
+const SECTIONS: [&str; 6] = [
+    "Notifications",
+    "Telegram",
+    "Mail access (MCP)",
+    "Sync & concurrency",
+    "Sign-in & protocol",
+    "Security & export",
 ];
 
 const THREAD_PRESETS: &[usize] = &[1, 4, 8, 16, 32, 64];
@@ -185,7 +198,7 @@ pub fn render_settings_view(
     let telegram = telegram_card(view, cx).into_any_element();
     let mcp = mcp_card(view, cx).into_any_element();
     let sync = ui::section(
-        "Sync & Concurrency",
+        "Sync & concurrency",
         vec![
             ui::setting_row(
                 "Periodic Check Interval",
@@ -218,7 +231,7 @@ pub fn render_settings_view(
         cx,
     );
     let oauth = ui::section(
-        "Thunderbird OAuth2 & Protocol",
+        "Sign-in & protocol",
         vec![
             ui::setting_row(
                 "Default Protocol for Interactive Sign-In",
@@ -236,7 +249,7 @@ pub fn render_settings_view(
         cx,
     );
     let security = ui::section(
-        "Security, Vault & Redacted Export",
+        "Security & export",
         vec![
             ui::setting_row(
                 "Credential Vault",
@@ -259,6 +272,10 @@ pub fn render_settings_view(
         cx,
     );
 
+    let wide = f32::from(window.viewport_size().width) >= SECTION_NAV_FROM;
+    // Room under the last section, so each nav entry can bring its own to the top.
+    let tail = (window.viewport_size().height - px(280.)).max(px(0.));
+
     div()
         .v_flex()
         .size_full()
@@ -267,33 +284,69 @@ pub fn render_settings_view(
         .child(ui::page_header(cx).child(ui::page_title("Settings")))
         .child(
             div()
-                .relative()
+                .h_flex()
+                .items_stretch()
                 .flex_1()
                 .min_h_0()
-                .vertical_scrollbar(&view.settings_scroll)
+                .when(wide, |el| el.child(section_nav(view, cx)))
                 .child(
                     div()
-                        .id("settings-scroll")
-                        .size_full()
-                        .overflow_y_scroll()
-                        .track_scroll(&view.settings_scroll)
+                        .relative()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .vertical_scrollbar(&view.settings_scroll)
                         .child(
                             div()
+                                .id("settings-scroll")
                                 .v_flex()
-                                .w_full()
-                                .max_w(px(820.))
-                                .p_5()
-                                .gap_5()
+                                .size_full()
+                                .max_w(px(760. + 48.))
+                                .px_6()
+                                .py_4()
+                                .gap_6()
+                                .overflow_y_scroll()
+                                .track_scroll(&view.settings_scroll)
                                 .child(notifications)
                                 .child(telegram)
                                 .child(mcp)
                                 .child(sync)
                                 .child(oauth)
-                                .child(security),
+                                .child(security)
+                                .child(div().h(tail).flex_shrink_0()),
                         ),
                 ),
         )
         .into_any_element()
+}
+
+/// Jumps to a section; the one at the top of the page is highlighted.
+fn section_nav(view: &OutlookAppView, cx: &mut Context<OutlookAppView>) -> Div {
+    let current = view.settings_scroll.top_item().min(SECTIONS.len() - 1);
+    let border = cx.theme().border;
+    div()
+        .v_flex()
+        .w(px(200.))
+        .flex_shrink_0()
+        .p_2()
+        .gap_0p5()
+        .border_r_1()
+        .border_color(border)
+        .children(SECTIONS.iter().enumerate().map(|(index, label)| {
+            ui::list_row(
+                div().id(SharedString::from(format!("settings-nav-{index}"))),
+                index == current,
+                cx,
+            )
+            .px_3()
+            .py_1p5()
+            .text_sm()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.settings_scroll.scroll_to_top_of_item(index);
+                cx.notify();
+            }))
+            .child(*label)
+        }))
 }
 
 fn ready_badge(label: &'static str, cx: &App) -> Div {
@@ -310,59 +363,65 @@ fn ready_badge(label: &'static str, cx: &App) -> Div {
 }
 
 fn notifications_section(view: &OutlookAppView, cx: &mut Context<OutlookAppView>) -> Div {
-    let switches = div()
-        .v_flex()
-        .gap_3()
-        .child(
-            div()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child("Get system alerts while Outlook Desktop is running. Verification codes may appear on the lock screen."),
-        )
-        .child(
-            Switch::new("sw-notifications")
-                .checked(view.settings.notifications_enabled)
-                .label("Enable desktop notifications")
-                .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                    this.settings.notifications_enabled = *checked;
-                    this.backend.save_settings(&this.settings);
-                    if *checked {
-                        this.backend.authorize_notifications();
-                    }
-                    cx.notify();
-                })),
-        )
-        .child(
-            Switch::new("sw-notification-otp")
-                .checked(view.settings.notify_otp_only)
-                .label("Only verification codes and security messages")
-                .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                    this.settings.notify_otp_only = *checked;
-                    this.backend.save_settings(&this.settings);
-                    cx.notify();
-                })),
-        )
-        .child(
-            Switch::new("sw-notification-sound")
-                .checked(view.settings.notify_sound)
-                .label("Play notification sound")
-                .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                    this.settings.notify_sound = *checked;
-                    this.backend.save_settings(&this.settings);
-                    cx.notify();
-                })),
-        )
-        .child(
-            div().h_flex().child(
-                Button::new("btn-test-notification")
-                    .small()
-                    .secondary()
-                    .label("Send Test Notification")
-                    .on_click(cx.listener(|this, _, _, _| {
-                        this.backend.send_test_notification(this.settings.notify_sound);
-                    })),
+    let enabled = Switch::new("sw-notifications")
+        .checked(view.settings.notifications_enabled)
+        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+            this.settings.notifications_enabled = *checked;
+            this.backend.save_settings(&this.settings);
+            if *checked {
+                this.backend.authorize_notifications();
+            }
+            cx.notify();
+        }));
+    let codes_only = Switch::new("sw-notification-otp")
+        .checked(view.settings.notify_otp_only)
+        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+            this.settings.notify_otp_only = *checked;
+            this.backend.save_settings(&this.settings);
+            cx.notify();
+        }));
+    let sound = Switch::new("sw-notification-sound")
+        .checked(view.settings.notify_sound)
+        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+            this.settings.notify_sound = *checked;
+            this.backend.save_settings(&this.settings);
+            cx.notify();
+        }));
+    let test = Button::new("btn-test-notification")
+        .small()
+        .secondary()
+        .label("Send Test Notification")
+        .on_click(cx.listener(|this, _, _, _| {
+            this.backend
+                .send_test_notification(this.settings.notify_sound);
+        }));
+    ui::section(
+        "Notifications",
+        vec![
+            ui::setting_row(
+                "Enable desktop notifications",
+                "Get system alerts while Outlook Desktop is running. Verification codes may appear on the lock screen.",
+                enabled,
+                cx,
             ),
-        )
-        .into_any_element();
-    ui::section("Notifications", vec![switches], cx)
+            ui::setting_row(
+                "Only verification codes and security messages",
+                "Skip everything else.",
+                codes_only,
+                cx,
+            ),
+            ui::setting_row(
+                "Play notification sound",
+                "Applies to new mail alerts and to the test notification.",
+                div()
+                    .h_flex()
+                    .gap_3()
+                    .items_center()
+                    .child(test)
+                    .child(sound),
+                cx,
+            ),
+        ],
+        cx,
+    )
 }

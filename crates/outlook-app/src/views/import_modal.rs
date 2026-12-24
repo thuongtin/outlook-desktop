@@ -122,12 +122,7 @@ pub fn render_import_modal(
         format!("Import {valid_count} Valid")
     };
 
-    div()
-        .absolute()
-        .inset_0()
-        // Nothing behind the overlay gets clicks, hover or scrolling.
-        .occlude()
-        .bg(ui::scrim())
+    let layer = div()
         .flex()
         .items_center()
         .justify_center()
@@ -355,8 +350,9 @@ pub fn render_import_modal(
                                 ),
                         ),
                 ),
-        )
-        .into_any_element()
+        );
+
+    ui::modal_layer(view.overlay_top(), layer).into_any_element()
 }
 
 fn render_toolbar(

@@ -605,7 +605,8 @@ impl OutlookAppView {
                     .update(cx, |inp, cx| inp.focus(window, cx));
             }
             NavTab::Mailbox => {
-                self.mailbox_picker_open = true;
+                self.mailbox_picker_open = f32::from(window.viewport_size().width)
+                    < crate::views::account_column::COLUMN_FROM;
                 self.mailbox_account_search_input
                     .update(cx, |inp, cx| inp.focus(window, cx));
                 cx.notify();
@@ -681,22 +682,56 @@ impl OutlookAppView {
 
     /// `Esc`: close top-most open popup/overlay cleanly.
     pub fn dismiss_top_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.palette.open {
+        if self.pending_delete.is_some() {
+            self.cancel_delete(window, cx);
+        } else if self.row_menu.take().is_some() {
+            // Reached only when the menu does not hold the focus itself.
+            self.accounts_focus.focus(window, cx);
+            cx.notify();
+        } else if self.palette.open {
             self.close_command_palette(window, cx);
         } else if self.search_autocomplete.open {
             self.search_autocomplete.close();
             cx.notify();
         } else if self.import_modal.open {
             self.close_import_modal(window, cx);
+        } else if self.leave_account_filter(window, cx) {
         } else if self.mailbox_picker_open {
             self.mailbox_picker_open = false;
             cx.notify();
         } else if self.show_quick_add {
             self.show_quick_add = false;
             cx.notify();
+        } else if self.active_tab == NavTab::Accounts && self.account_selection.len() > 0 {
+            self.account_selection.clear();
+            cx.notify();
         } else {
             self.close_compose(window, cx);
         }
+    }
+
+    /// `Esc` in a focused account filter: clears the text, then leaves the input.
+    fn leave_account_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let (input, rest) = match self.active_tab {
+            NavTab::Accounts => (&self.account_filter_input, &self.accounts_focus),
+            NavTab::Mailbox => (&self.mailbox_account_search_input, &self.focus_handle),
+            _ => return false,
+        };
+        if !input.focus_handle(cx).is_focused(window) {
+            return false;
+        }
+        if input.read(cx).value().is_empty() {
+            rest.clone().focus(window, cx);
+        } else {
+            input
+                .clone()
+                .update(cx, |input, cx| input.set_value("", window, cx));
+            if self.active_tab == NavTab::Accounts {
+                self.sync_account_selection(cx);
+            }
+        }
+        cx.notify();
+        true
     }
 
     fn load_autocomplete_sources(

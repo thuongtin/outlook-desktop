@@ -2,14 +2,13 @@ use std::path::PathBuf;
 
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::component::notification::Notification;
-use gpui_kit::component::table::TableState;
-use gpui_kit::component::*;
+use gpui_kit::component::{VirtualListScrollHandle, *};
 use gpui_kit::*;
 use outlook_auth::DeviceCodeChallenge;
-use outlook_core::{
-    Account, AccountStatus, AppSettings, Folder, MessageDetail, MessageSummary, SearchQuery,
-};
+use outlook_core::{Account, AppSettings, Folder, MessageDetail, MessageSummary, SearchQuery};
 
+use crate::account_selection::Selection;
+use crate::account_view::{Sort, SortKey, StatusFilter};
 use crate::autocomplete::AutocompleteState;
 use crate::bridge::{BackendHandle, UiNotification};
 use crate::compose_state::ComposeState;
@@ -21,7 +20,8 @@ use crate::keybindings::{
 };
 use crate::palette::{CommandPaletteState, PaletteMode};
 use crate::views;
-use crate::views::accounts_table::AccountsTableDelegate;
+use crate::views::accounts_actions::RowMenu;
+use crate::views::confirm_delete::PendingDelete;
 use crate::views::telegram_settings::TelegramForm;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -85,8 +85,15 @@ pub struct OutlookAppView {
     pub focus_handle: FocusHandle,
     pub active_tab: NavTab,
     pub accounts: Vec<Account>,
-    pub accounts_table: Entity<TableState<AccountsTableDelegate>>,
-    pub status_filter: Option<AccountStatus>,
+    pub status_filter: StatusFilter,
+    pub account_sort: Sort,
+    pub account_selection: Selection,
+    pub accounts_scroll: VirtualListScrollHandle,
+    pub accounts_focus: FocusHandle,
+    /// Healthy accounts per row, as last drawn.
+    pub account_columns: usize,
+    pub row_menu: Option<RowMenu>,
+    pub pending_delete: Option<PendingDelete>,
     pub account_filter_input: Entity<InputState>,
     pub quick_add_email_input: Entity<InputState>,
     pub show_quick_add: bool,
@@ -111,7 +118,11 @@ pub struct OutlookAppView {
     // Mailbox state
     pub selected_account_id: Option<i64>,
     pub mailbox_picker_open: bool,
+    /// Windows and Linux draw minimise, maximise and close inside the app.
+    pub draws_window_controls: bool,
     pub mailbox_account_search_input: Entity<InputState>,
+    pub column_filter: StatusFilter,
+    pub column_scroll: UniformListScrollHandle,
     pub folders: Vec<Folder>,
     pub selected_folder_id: Option<i64>,
     pub mailbox_all_folders: bool,
@@ -153,7 +164,6 @@ pub struct OutlookAppView {
     pub max_threads: usize,
     pub in_flight_accounts: usize,
     pub active_login: Option<ActiveLoginBanner>,
-    pub status_banner: Option<String>,
 
     pub compose: ComposeState,
     pub copy_feedback: CopyFeedback,
@@ -184,39 +194,19 @@ impl OutlookAppView {
             )
         });
         let palette_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(
-                "Jump to account, folder, screen, action — or type / to search mail...",
-            )
+            InputState::new(window, cx)
+                .placeholder("Jump to account, folder or action, type / to search mail")
         });
-        let mailbox_account_search_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Search accounts (10,000+ supported)...")
-        });
+        let mailbox_account_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Filter accounts…"));
         let focus_handle = cx.focus_handle();
         let telegram = TelegramForm::new(&backend, window, cx);
 
         let settings = backend.load_settings();
         let accounts = backend.list_accounts();
-        let weak_self = cx.weak_entity();
-        let accounts_for_table = accounts.clone();
-        let backend_for_table = backend.clone();
-        let accounts_table = cx.new(|cx| {
-            TableState::new(
-                AccountsTableDelegate::new(accounts_for_table, backend_for_table, weak_self),
-                window,
-                cx,
-            )
-            .multiple(true)
-            .sortable(true)
-            .col_resizable(true)
-            .col_movable(false)
-        });
-        let selection_events = accounts_table.read(cx).selection_events().clone();
         let subscriptions = vec![
             cx.observe(&account_filter_input, |this, _, cx| {
-                this.sync_accounts_table(cx);
-            }),
-            cx.subscribe(&selection_events, |_, _, _, cx| {
-                cx.notify();
+                this.sync_account_selection(cx);
             }),
             cx.subscribe_in(
                 &search_input,
@@ -279,8 +269,14 @@ impl OutlookAppView {
             focus_handle,
             active_tab: opts.initial_tab,
             accounts,
-            accounts_table,
-            status_filter: None,
+            status_filter: StatusFilter::All,
+            account_sort: Sort::default(),
+            account_selection: Selection::default(),
+            accounts_scroll: VirtualListScrollHandle::new(),
+            accounts_focus: cx.focus_handle(),
+            account_columns: 2,
+            row_menu: None,
+            pending_delete: None,
             account_filter_input,
             quick_add_email_input,
             show_quick_add: false,
@@ -298,7 +294,10 @@ impl OutlookAppView {
             import_input,
             selected_account_id,
             mailbox_picker_open: false,
+            draws_window_controls: cfg!(not(target_os = "macos")),
             mailbox_account_search_input,
+            column_filter: StatusFilter::All,
+            column_scroll: UniformListScrollHandle::new(),
             folders,
             selected_folder_id,
             mailbox_all_folders: false,
@@ -345,7 +344,6 @@ impl OutlookAppView {
             active_threads: 0,
             in_flight_accounts: 0,
             active_login: None,
-            status_banner: None,
             compose: ComposeState::default(),
             copy_feedback: CopyFeedback::default(),
         };
@@ -434,48 +432,30 @@ impl OutlookAppView {
         self.server_search_hits
             .retain(|m| live_ids.contains(&m.account_id));
         self.search_server_ids = self.server_search_hits.iter().map(|m| m.id).collect();
-        self.sync_accounts_table(cx);
+        self.sync_account_selection(cx);
         self.refresh_mailbox_data();
         self.refresh_local_search(cx);
         cx.notify();
     }
 
-    pub fn set_status_filter(&mut self, filter: Option<AccountStatus>, cx: &mut Context<Self>) {
+    pub fn set_status_filter(&mut self, filter: StatusFilter, cx: &mut Context<Self>) {
         self.status_filter = filter;
-        self.sync_accounts_table(cx);
+        self.sync_account_selection(cx);
+    }
+
+    /// Picking the current sort key again flips its direction.
+    pub fn sort_accounts_by(&mut self, key: SortKey, cx: &mut Context<Self>) {
+        self.account_sort = Sort {
+            key,
+            descending: self.account_sort.key == key && !self.account_sort.descending,
+        };
         cx.notify();
     }
 
-    pub fn sync_accounts_table(&mut self, cx: &mut Context<Self>) {
-        let filter_text = self
-            .account_filter_input
-            .read(cx)
-            .value()
-            .trim()
-            .to_ascii_lowercase();
-        let status_filter = self.status_filter;
-        let filtered: Vec<Account> = self
-            .accounts
-            .iter()
-            .filter(|a| status_filter.is_none_or(|st| a.status == st))
-            .filter(|a| {
-                filter_text.is_empty() || a.email.to_ascii_lowercase().contains(&filter_text)
-            })
-            .cloned()
-            .collect();
-        self.accounts_table.update(cx, |table, cx| {
-            table.delegate_mut().set_rows(filtered);
-            table.refresh(cx);
-        });
-    }
-
-    pub fn selected_account_ids(&self, cx: &App) -> Vec<i64> {
-        let table = self.accounts_table.read(cx);
-        let rows = table.selected_rows(cx);
-        let delegate = table.delegate();
-        rows.into_iter()
-            .filter_map(|ix| delegate.account_id_at(ix))
-            .collect()
+    pub fn set_column_filter(&mut self, filter: StatusFilter, cx: &mut Context<Self>) {
+        self.column_filter = filter;
+        self.column_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        cx.notify();
     }
 
     pub fn refresh_mailbox_data(&mut self) {
@@ -636,12 +616,10 @@ impl OutlookAppView {
                 cx.notify();
             }
             UiNotification::ToastSuccess(msg) => {
-                self.status_banner = Some(msg.clone());
                 window.push_notification(Notification::success(msg), cx);
                 cx.notify();
             }
             UiNotification::ToastError(msg) => {
-                self.status_banner = Some(msg.clone());
                 window.push_notification(error_toast(msg), cx);
                 cx.notify();
             }
@@ -770,11 +748,10 @@ impl OutlookAppView {
 impl Render for OutlookAppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_compose(window, cx);
-        let theme = cx.theme();
-        let bg = theme.background;
-        let border = theme.border;
-        let muted_fg = theme.muted_foreground;
-
+        // Focus left on a screen that is no longer drawn would mute the app shortcuts.
+        if self.active_tab != NavTab::Accounts && self.accounts_focus.is_focused(window) {
+            self.focus_handle.focus(window, cx);
+        }
         let main_pane = match self.active_tab {
             NavTab::Accounts => views::accounts::render_accounts_view(self, window, cx),
             NavTab::Mailbox => views::mailbox::render_mailbox_view(self, window, cx),
@@ -782,23 +759,7 @@ impl Render for OutlookAppView {
             NavTab::Rules => views::rules::render_rules_view(self, window, cx),
             NavTab::Settings => views::settings::render_settings_view(self, window, cx),
         };
-
-        let status_left = self.status_banner.clone().unwrap_or_else(|| {
-            if self.settings.check_interval_minutes > 0 {
-                format!(
-                    "Thunderbird OAuth2 (9e5f94bc...d753) | Auto-check every {}m",
-                    self.settings.check_interval_minutes
-                )
-            } else {
-                "Thunderbird OAuth2 (9e5f94bc...d753) | Auto-check paused".into()
-            }
-        });
-        let status_right = format!(
-            "Threads: {} / {} active | Accounts: {}",
-            self.active_threads,
-            self.max_threads,
-            self.accounts.len()
-        );
+        let bg = cx.theme().background;
 
         let mut root = div()
             .id("outlook-app-root")
@@ -826,6 +787,7 @@ impl Render for OutlookAppView {
             .size_full()
             .bg(bg)
             .relative()
+            .child(views::shell::render_top_bar(self, cx))
             .child(
                 div()
                     .h_flex()
@@ -833,7 +795,7 @@ impl Render for OutlookAppView {
                     .flex_1()
                     .min_h_0()
                     .overflow_hidden()
-                    .child(views::sidebar::render_sidebar(self, cx))
+                    .child(views::shell::render_rail(self, cx))
                     .child(
                         div()
                             .v_flex()
@@ -842,24 +804,9 @@ impl Render for OutlookAppView {
                             .min_w_0()
                             .min_h_0()
                             .overflow_hidden()
-                            .child(main_pane),
+                            .children(views::shell::render_login_banner(self, cx))
+                            .child(div().flex_1().min_h_0().child(main_pane)),
                     ),
-            )
-            .child(
-                div()
-                    .h_flex()
-                    .flex_shrink_0()
-                    .items_center()
-                    .justify_between()
-                    .h(px(28.))
-                    .px_4()
-                    .bg(bg)
-                    .border_t_1()
-                    .border_color(border)
-                    .text_xs()
-                    .text_color(muted_fg)
-                    .child(status_left)
-                    .child(status_right),
             );
 
         if self.import_modal.open {
@@ -869,6 +816,15 @@ impl Render for OutlookAppView {
         if self.palette.open {
             root = root.child(views::command_palette::render_command_palette(
                 self, window, cx,
+            ));
+        }
+
+        if let Some(pending) = &self.pending_delete {
+            root = root.child(views::confirm_delete::render_confirm_delete(
+                self.overlay_top(),
+                pending,
+                window,
+                cx,
             ));
         }
 

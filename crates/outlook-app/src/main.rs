@@ -2,6 +2,10 @@
 
 extern crate gpui_kit as gpui;
 
+mod account_selection;
+mod account_view;
+#[cfg(target_os = "macos")]
+mod app_menu;
 mod autocomplete;
 mod bridge;
 mod bridge_login;
@@ -516,9 +520,12 @@ fn main() -> anyhow::Result<()> {
                 ))),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Outlook Desktop".into()),
-                    appears_transparent: false,
-                    ..Default::default()
+                    appears_transparent: true,
+                    // Centered in the 48px top bar.
+                    traffic_light_position: Some(point(px(16.), px(17.))),
                 }),
+                // The top bar moves the window itself.
+                app_owns_titlebar_drag: true,
                 ..Default::default()
             };
 

@@ -14,15 +14,19 @@ use crate::keybindings::{
 };
 use crate::state::OutlookAppView;
 use crate::ui;
-use crate::views::copy_button;
-use crate::views::format_relative_ts;
 use crate::views::search_autocomplete::{AutocompleteHost, render_autocomplete_panel};
+use crate::views::{code_strip, copy_button, format_relative_ts};
 
 pub fn render_search_view(
     view: &OutlookAppView,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &mut Context<OutlookAppView>,
 ) -> AnyElement {
+    let list_w = if f32::from(window.viewport_size().width) >= 1180. {
+        420.
+    } else {
+        320.
+    };
     let theme = cx.theme();
     let border = theme.border;
     let muted = theme.muted_foreground;
@@ -34,9 +38,10 @@ pub fn render_search_view(
 
     let mut list_col = div().v_flex().gap_1().p_2();
     if view.search_results.is_empty() {
-        list_col = list_col.child(div().p_6().text_sm().text_color(muted).child(
-            "No local FTS5 matches. Type a query and click 'Search Local' or 'Search Server'.",
-        ));
+        list_col =
+            list_col.child(div().p_6().text_sm().text_color(muted).child(
+                "No local matches. Type a query and click 'Search Local' or 'Search Server'.",
+            ));
     } else {
         for msg in &view.search_results {
             let mid = msg.id;
@@ -45,69 +50,69 @@ pub fn render_search_view(
             let card = div()
                 .id(SharedString::from(format!("sr-{mid}")))
                 .v_flex()
-                .p_3()
-                .gap_1()
+                .px_3()
+                .py_2()
+                .gap_0p5()
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.search_selected_id = Some(mid);
                     cx.notify();
                 }));
-            let mut card = ui::list_row(card, is_sel, cx);
-            card = card
-                .child(
-                    div()
-                        .h_flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_semibold()
-                                .child(msg.account_email.clone()),
-                        )
-                        .child(if from_server {
-                            ui::badge("Server", ui::palette(cx).busy)
-                        } else {
-                            ui::badge("Local FTS5", ui::palette(cx).idle)
-                        }),
-                )
-                .child(
-                    div()
-                        .text_sm()
-                        .font_semibold()
-                        .truncate()
-                        .child(msg.subject.clone()),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(muted)
-                        .truncate()
-                        .child(msg.snippet.clone()),
-                )
-                .child(
-                    div()
-                        .h_flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .truncate()
-                                .text_xs()
-                                .text_color(muted)
-                                .child(format!(
-                                    "From: {} | {}",
-                                    msg.sender_email,
+            let sender = if msg.sender_name.is_empty() {
+                &msg.sender_email
+            } else {
+                &msg.sender_name
+            };
+            let card =
+                ui::list_row(card, is_sel, cx)
+                    .child(
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .gap_2()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .truncate()
+                                    .child(format!("{sender} · {}", msg.account_email)),
+                            )
+                            .child(div().flex_shrink_0().text_xs().text_color(muted).child(
+                                format!(
+                                    "{} · {}",
+                                    if from_server { "Server" } else { "Local" },
                                     format_relative_ts(Some(msg.received_at))
-                                )),
-                        )
-                        .when_some(msg.otp_code.clone(), |el, otp| {
-                            el.child(ui::code_chip(format!("OTP {otp}"), cx))
-                        }),
-                );
+                                        .trim_end_matches(" ago")
+                                ),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .gap_2()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .truncate()
+                                    .child(msg.subject.clone()),
+                            )
+                            .when_some(msg.otp_code.clone(), |el, otp| {
+                                el.child(ui::code_chip(otp, cx))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .truncate()
+                            .child(msg.snippet.clone()),
+                    );
             list_col = list_col.child(card);
         }
     }
@@ -127,53 +132,29 @@ pub fn render_search_view(
             )))
             .when_some(msg.otp_code.clone(), |el, otp| {
                 let otp_copy = otp.clone();
-                el.child(
-                    div()
-                        .h_flex()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .p_3()
-                        .rounded_lg()
-                        .bg(ui::color(ui::palette(cx).code.fill))
-                        .child(
-                            div()
-                                .text_base()
-                                .font_bold()
-                                .font_family(cx.theme().mono_font_family.clone())
-                                .text_color(ui::color(ui::palette(cx).code.text))
-                                .child(format!("OTP: {otp}")),
-                        )
-                        .child(
-                            copy_button(
-                                "sr-copy-otp",
-                                "Copy OTP",
-                                view.copy_feedback.is(Copied::SearchOtp(mid)),
-                            )
-                            .primary()
-                            .small()
-                            .min_w(px(112.))
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        otp_copy.clone(),
-                                    ));
-                                    this.flash_copied(Copied::SearchOtp(mid), cx);
-                                },
-                            )),
-                        ),
+                let copy = copy_button(
+                    "sr-copy-otp",
+                    "Copy OTP",
+                    view.copy_feedback.is(Copied::SearchOtp(mid)),
                 )
+                .primary()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(otp_copy.clone()));
+                    this.flash_copied(Copied::SearchOtp(mid), cx);
+                }));
+                el.child(code_strip(&otp, copy, cx))
             })
-            .child(ui::panel(cx).text_sm().child(msg.snippet.clone()))
+            .child(div().text_sm().child(msg.snippet.clone()))
             .child(
-                Button::new("sr-open-mailbox")
-                    .secondary()
-                    .small()
-                    .label("Open in Mailbox View")
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.open_search_result_in_mailbox(aid, fid, mid, cx);
-                    })),
+                div().h_flex().child(
+                    Button::new("sr-open-mailbox")
+                        .secondary()
+                        .small()
+                        .label("Open in Mailbox")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_search_result_in_mailbox(aid, fid, mid, cx);
+                        })),
+                ),
             )
             .into_any_element()
     } else {
@@ -189,8 +170,8 @@ pub fn render_search_view(
     let parsed_query = parse_search_query(&raw_query);
     let latency_label = view
         .search_last_ms
-        .map(|ms| format!("FTS5: {ms}ms"))
-        .unwrap_or_else(|| "FTS5 live".into());
+        .map(|ms| format!("{ms}ms"))
+        .unwrap_or_default();
 
     let mut search_bar_wrap = div()
         .id("search-input-ac-host")
@@ -213,7 +194,17 @@ pub fn render_search_view(
             this.search_autocomplete.close();
             cx.notify();
         }))
-        .child(Input::new(&view.search_input).bg(ui::field_fill(cx)));
+        .child(
+            Input::new(&view.search_input)
+                .prefix(
+                    Icon::empty()
+                        .path("icons/search.svg")
+                        .size_4()
+                        .text_color(muted),
+                )
+                .suffix(div().text_xs().text_color(muted).child(latency_label))
+                .bg(ui::field_fill(cx)),
+        );
 
     if view.search_autocomplete.open {
         search_bar_wrap = search_bar_wrap.key_context(CTX_SEARCH_AC);
@@ -223,21 +214,6 @@ pub fn render_search_view(
         .v_flex()
         .size_full()
         .relative()
-        .child(
-            ui::page_header(cx)
-                .child(ui::page_title("Global Search"))
-                .child(
-                    div()
-                        .h_flex()
-                        .items_center()
-                        .gap_2()
-                        .child(ui::badge(latency_label, ui::palette(cx).idle))
-                        .child(ui::note(
-                            format!("{} Focus · Tab Accept · Esc Close", primary_mod_label("F")),
-                            cx,
-                        )),
-                ),
-        )
         .child(
             div()
                 .v_flex()
@@ -257,7 +233,11 @@ pub fn render_search_view(
                             Button::new("sr-local-btn")
                                 .secondary()
                                 .small()
-                                .label("Search Local (FTS5)")
+                                .label("Search Local")
+                                .tooltip(format!(
+                                    "Search this computer. {} focus · Tab accept · Esc close",
+                                    primary_mod_label("F")
+                                ))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     let q = this.search_input.read(cx).value().to_string();
                                     if !q.trim().is_empty() {
@@ -280,7 +260,7 @@ pub fn render_search_view(
                                 .label(if view.search_running_server {
                                     "Searching Server..."
                                 } else {
-                                    "Search Server Now"
+                                    "Search Server"
                                 })
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     let q = this.search_input.read(cx).value().to_string();
@@ -296,7 +276,7 @@ pub fn render_search_view(
                                     let Some(server_q) = parsed.server_search_terms() else {
                                         window.push_notification(
                                             Notification::warning(
-                                                "Server search requires keywords or from:/to:/subject:; use Search Local (FTS5) for operator-only filters.",
+                                                "Server search requires keywords or from:/to:/subject:; use Search Local for operator-only filters.",
                                             ),
                                             cx,
                                         );
@@ -391,7 +371,7 @@ pub fn render_search_view(
                 .overflow_hidden()
                 .child(
                     div()
-                        .w(px(390.))
+                        .w(px(list_w))
                         .flex_shrink_0()
                         .h_full()
                         .min_h_0()
@@ -415,7 +395,7 @@ pub fn render_search_view(
         page = page.child(
             div()
                 .absolute()
-                .top(px(102.))
+                .top(px(50.))
                 .left(px(20.))
                 .right(px(20.))
                 .max_w(px(640.))

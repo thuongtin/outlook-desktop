@@ -81,6 +81,9 @@ pub fn register_keybindings(cx: &mut App) {
     }
 
     cx.bind_keys(bindings);
+    crate::views::accounts_actions::register_keybindings(cx);
+    #[cfg(target_os = "macos")]
+    crate::app_menu::install(cx);
 }
 
 /// Platform-appropriate display label for primary modifier shortcuts.
