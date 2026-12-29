@@ -204,8 +204,18 @@ impl OutlookAppView {
         cx.notify();
     }
 
-    fn focus_compose(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(session) = &self.compose.session {
+    fn focus_compose(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(session) = &self.compose.session
+            && self.active_tab == NavTab::Mailbox
+            && self.selected_message_id == Some(session.message_id)
+        {
+            // Only an explicit reply reveals the reader. Merely selecting a
+            // message with a saved draft must leave the compact list visible.
+            self.compact_reader = true;
+            self.mailbox_picker_open = false;
+            if self.selected_detail.is_none() {
+                self.selected_detail = self.backend.get_message_detail(session.message_id);
+            }
             session
                 .input
                 .update(cx, |input, cx| input.focus(window, cx));

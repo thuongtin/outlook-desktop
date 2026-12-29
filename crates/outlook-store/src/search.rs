@@ -66,7 +66,7 @@ impl Store {
         &self,
         query: &SearchQuery,
     ) -> Result<Vec<MessageSummary>, StoreError> {
-        let conn = self.reader_conn();
+        let conn = self.search_conn();
         let limit = if query.limit == 0 {
             100
         } else {
@@ -77,37 +77,20 @@ impl Store {
         let free_text_joined = parsed.free_text_joined();
         let fts_expr = build_fts_query(&free_text_joined);
 
-        let mut sql = String::new();
+        // Sort just the keys. Common prefixes can match every message, but only
+        // the newest limit rows need their snippets, sender and cached-body flags.
+        let mut sql = String::from("WITH hits AS MATERIALIZED (SELECT m.id FROM messages m");
         let mut bind: Vec<rusqlite::types::Value> = Vec::new();
-        let need_folder_join = !parsed.folder.is_empty();
-
+        if !parsed.account.is_empty() {
+            sql.push_str(" JOIN accounts a ON a.id = m.account_id");
+        }
+        if !parsed.folder.is_empty() {
+            sql.push_str(" JOIN folders fl ON fl.id = m.folder_id");
+        }
         if let Some(expr) = fts_expr {
-            sql.push_str(
-                r#"SELECT m.id, m.account_id, a.email, m.folder_id, m.remote_id, m.internet_message_id,
-                          m.received_at, m.first_seen_at, m.subject, m.sender_name, m.sender_email,
-                          m.snippet, m.otp_code, m.priority, m.is_read, m.has_attachments,
-                          m.size_bytes, m.body_text IS NOT NULL OR m.body_html_sanitized IS NOT NULL
-                   FROM messages_fts f
-                   JOIN messages m ON m.id = f.rowid
-                   JOIN accounts a ON a.id = m.account_id"#,
-            );
-            if need_folder_join {
-                sql.push_str(" JOIN folders fl ON fl.id = m.folder_id");
-            }
-            sql.push_str(" WHERE messages_fts MATCH ?");
+            sql.push_str(" JOIN messages_fts f ON m.id = f.rowid WHERE messages_fts MATCH ?");
             bind.push(expr.into());
         } else {
-            sql.push_str(
-                r#"SELECT m.id, m.account_id, a.email, m.folder_id, m.remote_id, m.internet_message_id,
-                          m.received_at, m.first_seen_at, m.subject, m.sender_name, m.sender_email,
-                          m.snippet, m.otp_code, m.priority, m.is_read, m.has_attachments,
-                          m.size_bytes, m.body_text IS NOT NULL OR m.body_html_sanitized IS NOT NULL
-                   FROM messages m
-                   JOIN accounts a ON a.id = m.account_id"#,
-            );
-            if need_folder_join {
-                sql.push_str(" JOIN folders fl ON fl.id = m.folder_id");
-            }
             sql.push_str(" WHERE 1=1");
         }
 
@@ -177,7 +160,15 @@ impl Store {
             bind.push(after.start_of_day_utc_ms().into());
         }
 
-        sql.push_str(" ORDER BY m.received_at DESC, m.id DESC LIMIT ?");
+        sql.push_str(
+            " ORDER BY m.received_at DESC, m.id DESC LIMIT ?)
+            SELECT m.id, m.account_id, a.email, m.folder_id, m.remote_id, m.internet_message_id,
+                   m.received_at, m.first_seen_at, m.subject, m.sender_name, m.sender_email,
+                   m.snippet, m.otp_code, m.priority, m.is_read, m.has_attachments,
+                   m.size_bytes, m.body_text IS NOT NULL OR m.body_html_sanitized IS NOT NULL
+            FROM hits JOIN messages m ON m.id = hits.id JOIN accounts a ON a.id = m.account_id
+            ORDER BY m.received_at DESC, m.id DESC",
+        );
         bind.push(limit.into());
 
         let mut stmt = conn.prepare(&sql)?;
@@ -199,7 +190,7 @@ impl Store {
         if ids.is_empty() {
             return Ok(std::collections::HashSet::new());
         }
-        let conn = self.reader_conn();
+        let conn = self.search_conn();
         let parsed = parse_search_query(&query.text);
         let placeholders = vec!["?"; ids.len()].join(", ");
         let need_folder_join = !parsed.folder.is_empty();

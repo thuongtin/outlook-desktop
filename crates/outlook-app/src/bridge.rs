@@ -63,6 +63,11 @@ pub fn login_client_id(stored: &str, client: LoginClient) -> (String, Option<&'s
 #[derive(Debug, Clone)]
 pub enum UiNotification {
     AccountsChanged,
+    HistoryLoaded {
+        account: i64,
+        folder: i64,
+        result: Result<usize, String>,
+    },
     Progress {
         active: usize,
         limit: usize,
@@ -86,6 +91,11 @@ pub enum UiNotification {
         message: String,
     },
     MessageDetailLoaded(Box<MessageDetail>),
+    MessageBodyFailed(i64),
+    RuleBodyFailed {
+        message_id: i64,
+        request: u64,
+    },
     ReplyPrepared {
         message_id: i64,
         result: Result<i64, String>,
@@ -186,6 +196,10 @@ impl BackendHandle {
                                 notify(&summary.new_message_notices);
                                 dirty_accounts = true;
                             }
+                            Ok(SchedulerEvent::FolderSynced(notices)) => {
+                                notify(&notices);
+                                dirty_accounts = true;
+                            }
                             Ok(SchedulerEvent::BatchAccountChecked) => {
                                 dirty_accounts = true;
                             }
@@ -261,40 +275,72 @@ impl BackendHandle {
         self.store.list_folders(account_id).unwrap_or_default()
     }
 
-    pub fn list_messages(
+    pub fn mailbox_page(
         &self,
-        account_id: Option<i64>,
-        folder_id: Option<i64>,
-        otp_only: bool,
+        (account, folder, otp): crate::mailbox_window::Scope,
+        before: Option<(i64, i64)>,
         limit: usize,
-    ) -> Vec<MessageSummary> {
-        self.store
-            .list_messages(account_id, folder_id, otp_only, limit)
-            .unwrap_or_default()
+    ) -> Result<(Vec<MessageSummary>, bool), outlook_store::StoreError> {
+        let mut rows = self.store.list_message_page(
+            account,
+            folder,
+            otp,
+            account.is_none(),
+            before,
+            limit + 1,
+        )?;
+        let (count, more) = if limit <= 100 {
+            outlook_core::pagination::window(rows.len(), limit)
+        } else {
+            (rows.len().min(limit), rows.len() > limit)
+        };
+        rows.truncate(count);
+        Ok((rows, more))
     }
 
-    pub fn list_unified_inbox_messages(&self, otp_only: bool, limit: usize) -> Vec<MessageSummary> {
-        self.store
-            .list_unified_inbox_messages(otp_only, limit)
-            .unwrap_or_default()
+    pub fn history_complete(&self, account: i64, folder: i64) -> bool {
+        self.scheduler.engine().history_complete(account, folder)
+    }
+
+    pub fn trigger_load_older(&self, account: i64, folder: i64, restart: bool) {
+        let sched = self.scheduler.clone();
+        let tx = self.ui_tx.clone();
+        self.rt.spawn(async move {
+            let result = sched.load_older(account, folder, restart).await;
+            let _ = tx.send(UiNotification::HistoryLoaded {
+                account,
+                folder,
+                result,
+            });
+        });
     }
 
     pub fn get_message_detail(&self, message_id: i64) -> Option<MessageDetail> {
         self.store.get_message_detail(message_id).ok().flatten()
     }
 
-    pub fn search_local(&self, query: &SearchQuery) -> Vec<MessageSummary> {
-        self.store.search_messages_fts(query).unwrap_or_default()
-    }
-
-    pub fn filter_message_ids_matching_query(
+    pub fn search_local(
         &self,
-        ids: &[i64],
         query: &SearchQuery,
-    ) -> std::collections::HashSet<i64> {
-        self.store
-            .filter_message_ids_matching_query(ids, query)
-            .unwrap_or_default()
+        hits: Vec<MessageSummary>,
+    ) -> Result<Vec<MessageSummary>, outlook_store::StoreError> {
+        let mut rows = self.store.search_messages_fts(query)?;
+        if hits.is_empty() {
+            return Ok(rows);
+        }
+        let mut seen: std::collections::HashSet<_> = rows.iter().map(|m| m.id).collect();
+        let ids: Vec<_> = hits
+            .iter()
+            .filter(|h| !seen.contains(&h.id))
+            .map(|h| h.id)
+            .collect();
+        let allowed = self.store.filter_message_ids_matching_query(&ids, query)?;
+        rows.extend(
+            hits.into_iter()
+                .filter(|m| allowed.contains(&m.id) && seen.insert(m.id)),
+        );
+        rows.sort_by_key(|m| std::cmp::Reverse((m.received_at, m.id)));
+        Ok(rows)
     }
 
     pub fn suggest_contacts(
@@ -499,6 +545,35 @@ impl BackendHandle {
     }
 
     pub fn trigger_load_message_body(&self, message_id: i64, allow_remote_images: bool) {
+        let handle = self.spawn_body_load(
+            message_id,
+            allow_remote_images,
+            UiNotification::MessageBodyFailed(message_id),
+        );
+        let mut slot = self.in_flight_body.lock().expect("in_flight_body poisoned");
+        if let Some(prev) = slot.replace(handle) {
+            prev.abort();
+        }
+    }
+
+    /// A rule test must not cancel the reader's download or report errors there.
+    pub fn trigger_rule_body(&self, message_id: i64, request: u64) {
+        self.spawn_body_load(
+            message_id,
+            false,
+            UiNotification::RuleBodyFailed {
+                message_id,
+                request,
+            },
+        );
+    }
+
+    fn spawn_body_load(
+        &self,
+        message_id: i64,
+        allow_remote_images: bool,
+        failure: UiNotification,
+    ) -> tokio::task::AbortHandle {
         let sched = self.scheduler.clone();
         let tx = self.ui_tx.clone();
         let handle = self.rt.spawn(async move {
@@ -509,17 +584,12 @@ impl BackendHandle {
                 Ok(detail) => {
                     let _ = tx.send(UiNotification::MessageDetailLoaded(Box::new(detail)));
                 }
-                Err(err) => {
-                    let _ = tx.send(UiNotification::ToastError(format!(
-                        "Failed to load message body: {err}"
-                    )));
+                Err(_) => {
+                    let _ = tx.send(failure);
                 }
             }
         });
-        let mut slot = self.in_flight_body.lock().expect("in_flight_body poisoned");
-        if let Some(prev) = slot.replace(handle.abort_handle()) {
-            prev.abort();
-        }
+        handle.abort_handle()
     }
 
     pub fn trigger_server_search(

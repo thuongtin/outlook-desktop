@@ -1,5 +1,8 @@
 use std::sync::Arc;
 
+pub(crate) mod history;
+use history::History;
+
 use outlook_auth::{AuthError, TokenManager, ValidAccessToken};
 use outlook_core::{
     AccountEvent, AccountStateSnapshot, AccountStatus, CheckSummary, MessageDetail, MessageSummary,
@@ -40,6 +43,7 @@ pub struct AccountSyncEngine {
     store: Store,
     tokens: TokenManager,
     backends: SyncBackends,
+    pub(crate) history: History,
 }
 
 impl AccountSyncEngine {
@@ -48,6 +52,7 @@ impl AccountSyncEngine {
             store,
             tokens,
             backends,
+            history: History::default(),
         }
     }
 
@@ -125,7 +130,7 @@ impl AccountSyncEngine {
                     let folders = b.list_folders(&tok.access_token, &em).await?;
                     let inbox = select_inbox_folder(&folders, proto);
                     let messages = b
-                        .fetch_messages(&tok.access_token, &em, &inbox, top)
+                        .fetch_message_page(&tok.access_token, &em, &inbox, top, None)
                         .await?;
                     Ok((folders, inbox, messages))
                 }
@@ -133,7 +138,8 @@ impl AccountSyncEngine {
             .await;
 
         match res {
-            Ok(((folders, inbox, messages), tok)) => {
+            Ok(((folders, inbox, page), tok)) => {
+                let messages = &page.messages;
                 let mut inbox_folder_id = None;
                 for f in &folders {
                     let fid = match self.store.upsert_folder(
@@ -205,7 +211,7 @@ impl AccountSyncEngine {
                 let mut new_messages = 0usize;
                 let mut new_otps = Vec::new();
                 let mut notices = Vec::new();
-                for m in &messages {
+                for m in messages {
                     match self.store_remote_meta(account_id, folder_id, m, now_ms, false) {
                         Ok(Some((code, notice))) => {
                             new_messages += 1;
@@ -257,6 +263,9 @@ impl AccountSyncEngine {
                         error_message: Some(e.to_string()),
                     };
                 }
+                let fetched = messages.len();
+                self.history
+                    .record_head(account_id, folder_id, tok.protocol, page);
                 // Junk only feeds its folder list and the rules, so it cannot fail the check.
                 let status = match self.sync_junk(&account, &tok, &folders, top, now_ms).await {
                     Ok(()) => AccountStatus::Ok,
@@ -266,7 +275,7 @@ impl AccountSyncEngine {
                     account_id,
                     email,
                     ok: true,
-                    fetched: messages.len(),
+                    fetched,
                     new_messages,
                     new_otp_codes: new_otps,
                     new_message_notices: notices,
@@ -291,60 +300,6 @@ impl AccountSyncEngine {
                 }
             }
         }
-    }
-
-    /// Synchronizes a specific remote folder (for example Junk or Archive) into SQLite.
-    pub async fn sync_folder(
-        &self,
-        account_id: i64,
-        folder_id: i64,
-        top: usize,
-        now_ms: i64,
-    ) -> Result<usize, String> {
-        let account = self
-            .store
-            .get_account(account_id)
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| "Account not found".to_owned())?;
-        let folder = self
-            .store
-            .list_folders(account_id)
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .find(|f| f.id == folder_id)
-            .ok_or_else(|| "Folder not found".to_owned())?;
-
-        let remote_folder = RemoteFolder {
-            remote_id: folder.remote_id.clone(),
-            display_name: folder.display_name.clone(),
-            well_known_role: folder.well_known_role.clone(),
-            unread_count: folder.unread_count,
-            total_count: folder.total_count,
-            imap_uidvalidity: folder.imap_uidvalidity,
-            imap_last_uid: folder.imap_last_uid,
-        };
-        let email = account.email.clone();
-        let backends = self.backends.clone();
-        let (messages, _tok) = self
-            .call_with_token_retry(account_id, now_ms, move |tok| {
-                let b = backends.for_protocol(tok.protocol).clone();
-                let em = email.clone();
-                let rf = remote_folder.clone();
-                async move { b.fetch_messages(&tok.access_token, &em, &rf, top).await }
-            })
-            .await
-            .map_err(|e| e.to_string())?;
-
-        let mut new_messages = 0usize;
-        for m in &messages {
-            if self
-                .store_remote_meta(account_id, folder_id, m, now_ms, false)?
-                .is_some()
-            {
-                new_messages += 1;
-            }
-        }
-        Ok(new_messages)
     }
 
     /// Downloads a stored message's MIME, first translating an id saved by another protocol.
@@ -536,57 +491,66 @@ impl AccountSyncEngine {
         now_ms: i64,
         preserve_existing_folder: bool,
     ) -> Result<Option<StoredNotice>, String> {
-        let otp = detect_otp(&m.subject, &m.snippet);
+        let message = Self::metadata(account_id, folder_id, m, now_ms);
         let inserted = self
             .store
-            .upsert_message_with_options(
-                &NewStoredMessage {
-                    account_id,
-                    folder_id,
-                    remote_id: m.remote_id.clone(),
-                    internet_message_id: m.internet_message_id.clone(),
-                    received_at: if m.received_at > 0 {
-                        m.received_at
-                    } else {
-                        now_ms
-                    },
-                    first_seen_at: now_ms,
-                    subject: m.subject.clone(),
-                    sender_name: m.sender_name.clone(),
-                    sender_email: m.sender_email.clone(),
-                    to_recipients: m.to_recipients.clone(),
-                    cc_recipients: m.cc_recipients.clone(),
-                    snippet: m.snippet.clone(),
-                    otp_code: otp.code.clone(),
-                    priority: otp.priority.as_str().to_owned(),
-                    is_read: m.is_read,
-                    has_attachments: m.has_attachments,
-                    size_bytes: m.size_bytes,
-                },
-                preserve_existing_folder,
-            )
+            .upsert_message_with_options(&message, preserve_existing_folder)
             .map_err(|e| e.to_string())?;
-        Ok(inserted.then(|| {
-            let safe_otp = otp.code.clone().filter(|_| {
-                redact_secrets_in_text(&m.subject) == m.subject
-                    && redact_secrets_in_text(&m.snippet) == m.snippet
-            });
-            (
-                otp.code,
-                NewMessageNotice {
-                    account_id,
-                    message_key: if m.internet_message_id.trim().is_empty() {
-                        format!("remote:{}", m.remote_id)
-                    } else {
-                        format!("internet:{}", m.internet_message_id.trim())
-                    },
-                    sender_email: m.sender_email.clone(),
-                    // Do not promote a credential fragment to an OS-visible code.
-                    otp_code: safe_otp,
-                    high_priority: otp.priority == outlook_core::OtpPriority::High,
+        Ok(inserted.then(|| Self::notice(m, &message)))
+    }
+
+    fn notice(m: &RemoteMessageMeta, message: &NewStoredMessage) -> StoredNotice {
+        let safe_otp = message.otp_code.clone().filter(|_| {
+            redact_secrets_in_text(&m.subject) == m.subject
+                && redact_secrets_in_text(&m.snippet) == m.snippet
+        });
+        (
+            message.otp_code.clone(),
+            NewMessageNotice {
+                account_id: message.account_id,
+                message_key: if m.internet_message_id.trim().is_empty() {
+                    format!("remote:{}", m.remote_id)
+                } else {
+                    format!("internet:{}", m.internet_message_id.trim())
                 },
-            )
-        }))
+                sender_email: m.sender_email.clone(),
+                // Do not promote a credential fragment to an OS-visible code.
+                otp_code: safe_otp,
+                high_priority: message.priority == outlook_core::OtpPriority::High.as_str(),
+            },
+        )
+    }
+
+    fn metadata(
+        account_id: i64,
+        folder_id: i64,
+        m: &RemoteMessageMeta,
+        now_ms: i64,
+    ) -> NewStoredMessage {
+        let otp = detect_otp(&m.subject, &m.snippet);
+        NewStoredMessage {
+            account_id,
+            folder_id,
+            remote_id: m.remote_id.clone(),
+            internet_message_id: m.internet_message_id.clone(),
+            received_at: if m.received_at > 0 {
+                m.received_at
+            } else {
+                now_ms
+            },
+            first_seen_at: now_ms,
+            subject: m.subject.clone(),
+            sender_name: m.sender_name.clone(),
+            sender_email: m.sender_email.clone(),
+            to_recipients: m.to_recipients.clone(),
+            cc_recipients: m.cc_recipients.clone(),
+            snippet: m.snippet.clone(),
+            otp_code: otp.code,
+            priority: otp.priority.as_str().to_owned(),
+            is_read: m.is_read,
+            has_attachments: m.has_attachments,
+            size_bytes: m.size_bytes,
+        }
     }
 
     fn record_sync_error(

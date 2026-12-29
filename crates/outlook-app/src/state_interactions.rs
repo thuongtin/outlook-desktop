@@ -1,4 +1,4 @@
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use gpui_kit::component::input::{InputEvent, InputState, Position};
 use gpui_kit::component::notification::Notification;
@@ -378,30 +378,20 @@ impl OutlookAppView {
     ) {
         self.active_tab = NavTab::Search;
         self.search_autocomplete.close();
-        self.search_generation = self.search_generation.wrapping_add(1);
-        self.search_running_server = false;
-        self.server_search_query = None;
-        self.server_search_hits.clear();
-        self.search_server_ids.clear();
+        self.reset_server_search();
 
         let len = query.len();
         set_input_text_and_cursor(&self.search_input, query.clone(), len, window, cx);
         if record_recent && !query.trim().is_empty() {
             self.backend.record_recent_search(query.trim());
         }
-        self.run_timed_local_search(cx);
-        cx.notify();
-    }
-
-    pub fn run_timed_local_search(&mut self, cx: &App) {
-        let start = Instant::now();
         self.refresh_local_search(cx);
-        self.search_last_ms = Some(start.elapsed().as_millis() as u64);
+        cx.notify();
     }
 
     pub fn on_search_input_event(
         &mut self,
-        _input: &Entity<InputState>,
+        input: &Entity<InputState>,
         event: &InputEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -417,7 +407,18 @@ impl OutlookAppView {
                 cx.notify();
             }
             InputEvent::Change => {
+                // A programmatic replace followed by Enter or a scope change
+                // already dispatched this query before GPUI delivers Change.
+                if self.search_requested.as_deref() == Some(input.read(cx).value().as_ref()) {
+                    return;
+                }
+                self.search_requested = None;
                 self.search_autocomplete.open = true;
+                self.reset_server_search();
+                self.search_pending = true;
+                self.search_failed = false;
+                self.search_selected_id = None;
+                self.search_results.clear();
                 self.search_debounce_gen = self.search_debounce_gen.wrapping_add(1);
                 self.search_ac_debounce_gen = self.search_ac_debounce_gen.wrapping_add(1);
                 let debounce_gen = self.search_debounce_gen;
@@ -446,7 +447,7 @@ impl OutlookAppView {
                         .await;
                     let _ = this.update_in(cx, |view, _, cx| {
                         if view.search_debounce_gen == debounce_gen {
-                            view.run_timed_local_search(cx);
+                            view.refresh_local_search(cx);
                             cx.notify();
                         }
                     });
@@ -517,11 +518,11 @@ impl OutlookAppView {
             if suggestion.replace_full_query {
                 self.search_autocomplete.close();
                 self.backend.record_recent_search(updated.trim());
-                self.run_timed_local_search(cx);
+                self.refresh_local_search(cx);
             } else {
                 self.search_autocomplete.open = true;
                 self.refresh_search_autocomplete(cx);
-                self.run_timed_local_search(cx);
+                self.refresh_local_search(cx);
             }
             cx.notify();
         }
@@ -541,11 +542,11 @@ impl OutlookAppView {
             if suggestion.replace_full_query {
                 self.search_autocomplete.close();
                 self.backend.record_recent_search(updated.trim());
-                self.run_timed_local_search(cx);
+                self.refresh_local_search(cx);
             } else {
                 self.search_autocomplete.open = true;
                 self.refresh_search_autocomplete(cx);
-                self.run_timed_local_search(cx);
+                self.refresh_local_search(cx);
             }
             cx.notify();
         }
@@ -574,7 +575,7 @@ impl OutlookAppView {
                 }
                 self.search_generation = self.search_generation.wrapping_add(1);
                 self.search_running_server = false;
-                self.run_timed_local_search(cx);
+                self.refresh_local_search(cx);
                 cx.notify();
             }
         }
@@ -620,6 +621,7 @@ impl OutlookAppView {
             }
             NavTab::Settings | NavTab::Rules => {
                 self.active_tab = NavTab::Search;
+                self.refresh_local_search(cx);
                 self.search_autocomplete.open = true;
                 self.refresh_search_autocomplete(cx);
                 self.search_input
@@ -698,6 +700,14 @@ impl OutlookAppView {
         } else if self.leave_account_filter(window, cx) {
         } else if self.mailbox_picker_open {
             self.mailbox_picker_open = false;
+            cx.notify();
+        } else if self.active_tab == NavTab::Mailbox
+            && self.compact_reader
+            && f32::from(window.viewport_size().width) < 780.
+            && self.compose.session.is_none()
+        {
+            self.compact_reader = false;
+            self.focus_handle.focus(window, cx);
             cx.notify();
         } else if self.show_quick_add {
             self.show_quick_add = false;

@@ -1,7 +1,7 @@
 //! Schema V4: notification rules, their work queue and the outbox. Additive, so 0.2.1
 //! ignores the tables (its inserts still fire the triggers; stale rows are dropped later).
 
-use rusqlite::Connection;
+use rusqlite::Transaction;
 
 const SCHEMA_V4: &str = r#"
 CREATE TABLE IF NOT EXISTS notify_rules (
@@ -50,15 +50,13 @@ BEGIN
 END;
 "#;
 
-/// Creates the V4 tables and records the version in one transaction.
-pub(crate) fn migrate_v4(conn: &Connection) -> rusqlite::Result<()> {
-    let tx = conn.unchecked_transaction()?;
+pub(crate) fn migrate_v4(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     tx.execute_batch(SCHEMA_V4)?;
     tx.execute(
         "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', '4')",
         [],
     )?;
-    tx.commit()
+    Ok(())
 }
 
 #[cfg(test)]

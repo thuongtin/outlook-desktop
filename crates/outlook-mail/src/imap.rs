@@ -1,3 +1,4 @@
+use outlook_core::pagination::{next_uid, uid_candidates, window};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,7 +12,9 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWrite
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
-use crate::backend::{MailBackend, MailError, RemoteFolder, RemoteMessageMeta};
+use crate::backend::{
+    MailBackend, MailError, MessageCursor, MessagePage, RemoteFolder, RemoteMessageMeta,
+};
 
 pub const DEFAULT_IMAP_HOST: &str = "outlook.office365.com";
 pub const DEFAULT_IMAP_PORT: u16 = 993;
@@ -108,8 +111,22 @@ impl MailBackend for ImapBackend {
         folder: &RemoteFolder,
         top: usize,
     ) -> Result<Vec<RemoteMessageMeta>, MailError> {
+        Ok(self
+            .fetch_message_page(access_token, email, folder, top, None)
+            .await?
+            .messages)
+    }
+
+    async fn fetch_message_page(
+        &self,
+        access_token: &SecretString,
+        email: &str,
+        folder: &RemoteFolder,
+        top: usize,
+        cursor: Option<&MessageCursor>,
+    ) -> Result<MessagePage, MailError> {
         let mut client = self.connect_and_auth(email, access_token).await?;
-        let msgs = client.fetch_latest(&folder.remote_id, top).await?;
+        let msgs = client.fetch_page(&folder.remote_id, top, cursor).await?;
         let _ = client.logout().await;
         Ok(msgs)
     }
@@ -307,17 +324,75 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ImapClient<S> {
         folder: &str,
         top: usize,
     ) -> Result<Vec<RemoteMessageMeta>, MailError> {
+        Ok(self.fetch_page(folder, top, None).await?.messages)
+    }
+
+    pub async fn fetch_page(
+        &mut self,
+        folder: &str,
+        top: usize,
+        cursor: Option<&MessageCursor>,
+    ) -> Result<MessagePage, MailError> {
         let uidvalidity = self.examine_folder(folder).await?;
-        let search = self.command("UID SEARCH ALL").await?;
-        let mut uids = parse_search_uids(&search.untagged);
-        uids.sort_unstable();
-        let take_n = top.clamp(1, 100);
-        let selected: Vec<u32> = uids.into_iter().rev().take(take_n).collect();
-        if selected.is_empty() {
-            return Ok(Vec::new());
+        if uidvalidity == 0 {
+            return Err(MailError::Imap("Missing UIDVALIDITY".into()));
         }
-        self.fetch_uids_metadata(folder, &selected, uidvalidity)
-            .await
+        let (through, command) = match cursor {
+            None => (u32::MAX, "UID SEARCH ALL".to_owned()),
+            Some(MessageCursor::Imap {
+                uidvalidity: expected,
+                through,
+            }) if *expected == uidvalidity && *through > 0 => {
+                (*through, format!("UID SEARCH UID 1:{through}"))
+            }
+            _ => {
+                return Err(MailError::Imap(
+                    "UIDVALIDITY or protocol changed. Refresh the folder.".into(),
+                ));
+            }
+        };
+        let search = self.command(&command).await?;
+        let mut uids = parse_search_uids(&search.untagged)?;
+        uids.sort_unstable_by(|a, b| b.cmp(a));
+        let candidates = uid_candidates(&uids, through);
+        let (count, more) = window(candidates.len(), top);
+        let selected = &candidates[..count];
+        let next = more.then(|| MessageCursor::Imap {
+            uidvalidity,
+            through: next_uid(selected[count - 1]),
+        });
+        let mut messages = Vec::new();
+        if !selected.is_empty() {
+            let mut wanted: std::collections::HashSet<_> = selected.iter().copied().collect();
+            for item in self
+                .fetch_uids_metadata(folder, selected, uidvalidity)
+                .await?
+            {
+                if parse_imap_remote_id(&item.remote_id).is_some_and(|(_, uid)| wanted.remove(&uid))
+                {
+                    messages.push(item);
+                }
+            }
+            if !wanted.is_empty() {
+                // A concurrent expunge is harmless. An incomplete FETCH for
+                // a still-present UID must not move the cursor past it.
+                let missing = wanted
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let check = self.command(&format!("UID SEARCH UID {missing}")).await?;
+                if parse_search_uids(&check.untagged)?
+                    .iter()
+                    .any(|uid| wanted.contains(uid))
+                {
+                    return Err(MailError::Imap(
+                        "Incomplete UID FETCH. Retry this page.".into(),
+                    ));
+                }
+            }
+        }
+        Ok(MessagePage { messages, next })
     }
 
     pub async fn search_inbox(
@@ -338,7 +413,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ImapClient<S> {
                     .await?
             }
         };
-        let mut uids = parse_search_uids(&search.untagged);
+        let mut uids = parse_search_uids(&search.untagged)?;
         uids.sort_unstable();
         let selected: Vec<u32> = uids.into_iter().rev().take(top.clamp(1, 50)).collect();
         if selected.is_empty() {
@@ -614,19 +689,33 @@ fn infer_imap_role(name: &str) -> Option<String> {
     }
 }
 
-fn parse_search_uids(untagged: &[Vec<u8>]) -> Vec<u32> {
+fn parse_search_uids(untagged: &[Vec<u8>]) -> Result<Vec<u32>, MailError> {
     let mut uids = Vec::new();
+    let mut found = false;
     for raw in untagged {
         let line = String::from_utf8_lossy(raw);
-        if let Some(rest) = line.trim().strip_prefix("* SEARCH") {
-            for tok in rest.split_whitespace() {
-                if let Ok(uid) = tok.parse::<u32>() {
-                    uids.push(uid);
-                }
-            }
+        let mut parts = line.split_whitespace();
+        if parts.next() != Some("*")
+            || !parts
+                .next()
+                .is_some_and(|s| s.eq_ignore_ascii_case("SEARCH"))
+        {
+            continue;
+        }
+        found = true;
+        for tok in parts {
+            let uid = tok
+                .parse::<u32>()
+                .ok()
+                .filter(|n| *n != 0)
+                .ok_or_else(|| MailError::Imap("Invalid UID in SEARCH response".into()))?;
+            uids.push(uid);
         }
     }
-    uids
+    if !found {
+        return Err(MailError::Imap("Missing SEARCH response".into()));
+    }
+    Ok(uids)
 }
 
 pub(crate) fn parse_imap_remote_id(remote_id: &str) -> Option<(Option<u32>, u32)> {

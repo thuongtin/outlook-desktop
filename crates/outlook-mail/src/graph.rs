@@ -1,5 +1,6 @@
 use crate::imap::parse_imap_remote_id;
 use crate::reply_headers::bracketed;
+use outlook_core::pagination::{accept_link, page_size, retry_delay};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -9,9 +10,12 @@ use outlook_core::secret::sanitize_error_message;
 use outlook_core::{EmailAddress, SecretString};
 use serde::Deserialize;
 
-use crate::backend::{MailBackend, MailError, RemoteFolder, RemoteMessageMeta};
+use crate::backend::{
+    MailBackend, MailError, MessageCursor, MessagePage, RemoteFolder, RemoteMessageMeta,
+};
 
 pub const DEFAULT_GRAPH_BASE: &str = "https://graph.microsoft.com/v1.0";
+const MESSAGE_FIELDS: &str = "id,parentFolderId,internetMessageId,subject,from,receivedDateTime,isRead,bodyPreview,hasAttachments,toRecipients,ccRecipients";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Clone)]
@@ -25,6 +29,7 @@ impl GraphBackend {
         let client = reqwest::Client::builder()
             .user_agent(OUTLOOK_USER_AGENT)
             .timeout(REQUEST_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| MailError::Network(e.to_string()))?;
         Ok(Self {
@@ -35,6 +40,24 @@ impl GraphBackend {
 
     pub fn production() -> Result<Self, MailError> {
         Self::new(DEFAULT_GRAPH_BASE)
+    }
+
+    fn check_link(&self, link: &str, current: Option<&str>) -> Result<(), MailError> {
+        let clean = url::Url::parse(link).is_ok_and(|url| {
+            url.username().is_empty() && url.password().is_none() && url.fragment().is_none()
+        });
+        // Rattle checks the boolean policy. URL parsing, origin comparison
+        // and the history of earlier (non-adjacent) links are Rust's job.
+        if !accept_link(
+            same_origin(&url::Url::parse(&self.base_url).ok(), link),
+            clean,
+            current == Some(link),
+        ) {
+            return Err(MailError::Network(
+                "Invalid or repeated Graph continuation".into(),
+            ));
+        }
+        Ok(())
     }
 
     async fn get_with_retry(
@@ -55,34 +78,31 @@ impl GraphBackend {
             for &(k, v) in extra_headers {
                 req = req.header(k, v);
             }
-            let resp = req
-                .send()
-                .await
-                .map_err(|e| MailError::Network(sanitize_error_message(&e.to_string(), 200)))?;
+            let resp = req.send().await.map_err(|e| {
+                MailError::Network(sanitize_error_message(&e.without_url().to_string(), 200))
+            })?;
             let status = resp.status().as_u16();
             if status == 401 {
                 let err = parse_graph_error(resp).await;
                 return Err(MailError::Unauthorized(err.to_string()));
             }
+            let retry_ms = parse_retry_after_ms(resp.headers().get("retry-after"));
+            if let Some(wait) = retry_delay(
+                status,
+                attempt,
+                attempts,
+                retry_ms.is_some(),
+                retry_ms.unwrap_or(0) as u64,
+            ) {
+                tokio::time::sleep(Duration::from_millis(wait)).await;
+                continue;
+            }
             if status == 429 {
-                let retry_ms = parse_retry_after_ms(resp.headers().get("retry-after"));
-                if attempt < attempts && retry_ms.is_some_and(|ms| ms <= 3_000) {
-                    tokio::time::sleep(Duration::from_millis(retry_ms.unwrap_or(1_000) as u64))
-                        .await;
-                    continue;
-                }
                 let err = parse_graph_error(resp).await;
                 return Err(MailError::RateLimited {
                     retry_after_ms: retry_ms,
                     message: err.to_string(),
                 });
-            }
-            if matches!(status, 503 | 504) && attempt < attempts {
-                let wait = parse_retry_after_ms(resp.headers().get("retry-after"))
-                    .unwrap_or(1_000)
-                    .clamp(200, 3_000) as u64;
-                tokio::time::sleep(Duration::from_millis(wait)).await;
-                continue;
             }
             if !(200..300).contains(&status) {
                 return Err(parse_graph_error(resp).await);
@@ -293,34 +313,66 @@ impl MailBackend for GraphBackend {
         folder: &RemoteFolder,
         top: usize,
     ) -> Result<Vec<RemoteMessageMeta>, MailError> {
-        let capped = top.clamp(1, 100);
-        let folder_seg =
-            url::form_urlencoded::byte_serialize(folder.remote_id.as_bytes()).collect::<String>();
-        let mut url = url::Url::parse(&format!(
-            "{}/me/mailFolders/{folder_seg}/messages",
-            self.base_url
-        ))
-        .map_err(|e| MailError::Network(e.to_string()))?;
-        url.query_pairs_mut()
-            .append_pair(
-                "$select",
-                "id,parentFolderId,internetMessageId,subject,from,receivedDateTime,isRead,bodyPreview,hasAttachments,toRecipients,ccRecipients",
-            )
-            .append_pair("$orderby", "receivedDateTime desc")
-            .append_pair("$top", &capped.to_string());
+        Ok(self
+            .fetch_message_page(access_token, _email, folder, top, None)
+            .await?
+            .messages)
+    }
 
+    async fn fetch_message_page(
+        &self,
+        access_token: &SecretString,
+        _email: &str,
+        folder: &RemoteFolder,
+        top: usize,
+        cursor: Option<&MessageCursor>,
+    ) -> Result<MessagePage, MailError> {
+        let url = match cursor {
+            Some(MessageCursor::Graph(link)) => {
+                self.check_link(link, None)?;
+                link.clone()
+            }
+            Some(_) => return Err(MailError::Network("Expected a Graph continuation".into())),
+            None => {
+                let capped = page_size(top);
+                let folder_seg = url::form_urlencoded::byte_serialize(folder.remote_id.as_bytes())
+                    .collect::<String>();
+                let mut url = url::Url::parse(&format!(
+                    "{}/me/mailFolders/{folder_seg}/messages",
+                    self.base_url
+                ))
+                .map_err(|e| MailError::Network(e.to_string()))?;
+                url.query_pairs_mut()
+                    .append_pair("$select", MESSAGE_FIELDS)
+                    .append_pair("$orderby", "receivedDateTime desc")
+                    .append_pair("$top", &capped.to_string());
+
+                url.to_string()
+            }
+        };
         let resp = self
-            .get_with_retry(url.as_str(), access_token, "application/json", &[], 3)
+            .get_with_retry(&url, access_token, "application/json", &[], 3)
             .await?;
         let payload: GraphListResponse<GraphMessage> = resp
             .json()
             .await
-            .map_err(|e| MailError::Network(e.to_string()))?;
-        Ok(payload
-            .value
-            .into_iter()
-            .filter_map(graph_to_remote_meta)
-            .collect())
+            .map_err(|e| MailError::Network(e.without_url().to_string()))?;
+        if let Some(link) = &payload.next_link {
+            self.check_link(link, Some(&url))?;
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut messages = Vec::new();
+        for item in payload.value {
+            let meta = graph_to_remote_meta(item)
+                .ok_or_else(|| MailError::Network("Invalid Graph message ID".into()))?;
+            if seen.insert(meta.remote_id.clone()) {
+                messages.push(meta);
+            }
+        }
+        Ok(MessagePage {
+            messages,
+            next: payload.next_link.map(MessageCursor::Graph),
+        })
     }
 
     async fn fetch_raw_mime(
@@ -402,10 +454,7 @@ impl MailBackend for GraphBackend {
         let mut url = url::Url::parse(&format!("{}/me/messages", self.base_url))
             .map_err(|e| MailError::Network(e.to_string()))?;
         url.query_pairs_mut()
-            .append_pair(
-                "$select",
-                "id,parentFolderId,internetMessageId,subject,from,receivedDateTime,isRead,bodyPreview,hasAttachments,toRecipients,ccRecipients",
-            )
+            .append_pair("$select", MESSAGE_FIELDS)
             .append_pair("$search", &format!("\"{escaped}\""))
             .append_pair("$top", &capped.to_string());
 
@@ -491,7 +540,7 @@ fn map_recipients(list: Option<Vec<GraphRecipient>>) -> Vec<EmailAddress> {
 }
 
 fn graph_to_remote_meta(g: GraphMessage) -> Option<RemoteMessageMeta> {
-    if g.id.is_empty() {
+    if g.id.trim().is_empty() || g.id.len() > 2048 {
         return None;
     }
     let received_at = g
@@ -504,7 +553,7 @@ fn graph_to_remote_meta(g: GraphMessage) -> Option<RemoteMessageMeta> {
     let sender_name = clean_text(sender.as_ref().and_then(|s| s.name.clone()), 240);
     let sender_email = clean_text(sender.and_then(|s| s.address), 320).to_ascii_lowercase();
     Some(RemoteMessageMeta {
-        remote_id: g.id.chars().take(2048).collect(),
+        remote_id: g.id,
         parent_folder_remote_id: g
             .parent_folder_id
             .filter(|s| !s.trim().is_empty())
@@ -556,7 +605,9 @@ async fn parse_graph_error(resp: reqwest::Response) -> MailError {
 
 fn parse_retry_after_ms(header: Option<&reqwest::header::HeaderValue>) -> Option<i64> {
     let raw = header?.to_str().ok()?.trim();
-    if let Ok(secs) = raw.parse::<i64>() {
+    if let Ok(secs) = raw.parse::<i64>()
+        && secs >= 0
+    {
         return Some(secs.saturating_mul(1000));
     }
     None
@@ -573,7 +624,6 @@ fn same_origin(base: &Option<url::Url>, candidate: &str) -> bool {
 
 #[derive(Deserialize)]
 struct GraphListResponse<T> {
-    #[serde(default = "Vec::new")]
     value: Vec<T>,
     #[serde(rename = "@odata.nextLink")]
     next_link: Option<String>,

@@ -8,7 +8,10 @@ pub mod reply_mime;
 pub mod sender;
 pub mod smtp;
 
-pub use backend::{MAX_RAW_MIME_BYTES, MailBackend, MailError, RemoteFolder, RemoteMessageMeta};
+pub use backend::{
+    MAX_RAW_MIME_BYTES, MailBackend, MailError, MessageCursor, MessagePage, RemoteFolder,
+    RemoteMessageMeta,
+};
 pub use graph::{DEFAULT_GRAPH_BASE, GraphBackend};
 pub use graph_send::GraphSender;
 pub use imap::{DEFAULT_IMAP_HOST, DEFAULT_IMAP_PORT, ImapBackend, encode_xoauth2};

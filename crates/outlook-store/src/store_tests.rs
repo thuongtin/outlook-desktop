@@ -473,3 +473,80 @@ fn mark_account_checked_uses_authoritative_folder_counts_over_partial_cache() {
     assert_eq!(after_signout.status, AccountStatus::NotLoggedIn);
     assert!(!after_signout.has_refresh_token);
 }
+
+#[test]
+fn failed_history_transaction_can_be_replayed_without_partial_rows_or_notices() {
+    let store = test_store();
+    let parsed = parse_import_text("test@outlook.com", ImportParseOptions::default());
+    store
+        .import_accounts(&parsed.accounts, false, 1000)
+        .unwrap();
+    let account_id = store.list_accounts().unwrap()[0].id;
+    let folder_id = store
+        .upsert_folder(
+            &UpsertFolderInput {
+                account_id,
+                remote_id: "folder".into(),
+                display_name: "Inbox".into(),
+                well_known_role: Some("inbox".into()),
+                unread_count: 0,
+                total_count: 2,
+                imap_uidvalidity: None,
+                imap_last_uid: None,
+            },
+            1000,
+        )
+        .unwrap();
+    let rule = store.create_rule("test", "{}", None, 1000).unwrap();
+    store.set_rule_enabled(rule, true, 1000).unwrap();
+    let first = NewStoredMessage {
+        account_id,
+        folder_id,
+        remote_id: "one".into(),
+        internet_message_id: String::new(),
+        received_at: 1,
+        first_seen_at: 1000,
+        subject: "fixture".into(),
+        sender_name: String::new(),
+        sender_email: String::new(),
+        to_recipients: vec![],
+        cc_recipients: vec![],
+        snippet: String::new(),
+        otp_code: None,
+        priority: "normal".into(),
+        is_read: true,
+        has_attachments: false,
+        size_bytes: 1,
+    };
+    let mut second = NewStoredMessage {
+        folder_id: -1,
+        remote_id: "two".into(),
+        ..first.clone()
+    };
+    assert!(
+        store
+            .store_history_page(&[first.clone(), second.clone()])
+            .is_err()
+    );
+    assert!(
+        store
+            .list_messages(None, None, false, 10)
+            .unwrap()
+            .is_empty()
+    );
+    second.folder_id = folder_id;
+    let rows = [first, second];
+    assert_eq!(store.store_history_page(&rows).unwrap(), 2);
+    assert_eq!(store.store_history_page(&rows).unwrap(), 0);
+    assert!(store.due_rule_checks(1000, 10).unwrap().is_empty());
+}
+
+#[test]
+fn disk_search_does_not_lock_foreground_readers() {
+    let dir = tempfile::tempdir().unwrap();
+    let crypto = VaultCrypto::from_provider(&InMemoryKeyProvider::from_bytes([42; 32])).unwrap();
+    let store = Store::open(&dir.path().join("isolated.db"), crypto).unwrap();
+    let _scan = store.search_conn();
+    assert!(store.reader.try_lock().is_ok());
+    assert!(store.writer.try_lock().is_ok());
+}

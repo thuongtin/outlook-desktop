@@ -6,7 +6,7 @@ use gpui_kit::*;
 use outlook_core::rules::Truth;
 
 use crate::bridge::TestRow;
-use crate::rules_state::{RulesScreen, TestState};
+use crate::rules_state::{BodyLoad, RulesScreen, TestState};
 use crate::state::OutlookAppView;
 use crate::ui;
 use crate::views::rules::date_time;
@@ -103,6 +103,7 @@ fn mail_card(test: &TestState, row: &TestRow, cx: &mut Context<OutlookAppView>) 
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if let Some(test) = this.rules.test.as_mut() {
                                 test.selected = (!open).then_some(id);
+                                test.body_load = BodyLoad::Idle;
                             }
                             cx.notify();
                         })),
@@ -126,24 +127,39 @@ fn mail_card(test: &TestState, row: &TestRow, cx: &mut Context<OutlookAppView>) 
         );
     }
     if !row.has_body {
+        let label = match test.body_load {
+            BodyLoad::Idle => "Load body",
+            BodyLoad::Loading(_) => "Loading…",
+            BodyLoad::Failed => "Retry",
+        };
+        let note = if test.body_load == BodyLoad::Failed {
+            ui::note(
+                "Could not load this message body. Check the account and retry.",
+                cx,
+            )
+            .debug_selector(|| "rule-body-error".into())
+            .text_color(ui::color(ui::palette(cx).danger.text))
+        } else {
+            ui::note("The body of this mail has not been downloaded.", cx)
+        };
         item = item.child(
             div()
                 .h_flex()
                 .flex_wrap()
                 .gap_2()
                 .items_center()
-                .child(ui::note(
-                    "The body of this mail has not been downloaded.",
-                    cx,
-                ))
+                .child(note)
                 .child(
-                    Button::new(SharedString::from(format!("test-{id}-body")))
-                        .small()
-                        .secondary()
-                        .label("Load body")
-                        .on_click(cx.listener(move |this, _, _, _| {
-                            this.backend.trigger_load_message_body(id, false);
-                        })),
+                    div().debug_selector(|| "rule-load-body".into()).child(
+                        Button::new(SharedString::from(format!("test-{id}-body")))
+                            .small()
+                            .secondary()
+                            .label(label)
+                            .disabled(matches!(test.body_load, BodyLoad::Loading(_)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.rules_load_body(id, cx);
+                            })),
+                    ),
                 ),
         );
     }

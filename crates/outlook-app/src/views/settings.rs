@@ -28,13 +28,14 @@ const INTERVAL_PRESETS: &[(u32, &str)] = &[
 /// Below this window width the section list is dropped.
 const SECTION_NAV_FROM: f32 = 900.;
 /// In the order the sections are laid out.
-const SECTIONS: [&str; 6] = [
+const SECTIONS: [&str; 7] = [
     "Notifications",
     "Telegram",
     "Mail access (MCP)",
     "Sync & concurrency",
     "Sign-in & protocol",
     "Security & export",
+    "Keyboard shortcuts",
 ];
 
 const THREAD_PRESETS: &[usize] = &[1, 4, 8, 16, 32, 64];
@@ -107,7 +108,7 @@ pub fn render_settings_view(
         let active = view.settings.sync_top == top;
         let b = Button::new(SharedString::from(format!("top-{top}")))
             .small()
-            .label(format!("Top {top}"));
+            .label(format!("{top} per page"));
         let b = ui::segment(b, active, cx);
         top_row = top_row.child(b.on_click(cx.listener(move |this, _, _, cx| {
             this.settings.sync_top = top;
@@ -217,7 +218,7 @@ pub fn render_settings_view(
             ),
             ui::setting_row(
                 "Messages Per Sync & Daily Token Keep-Alive",
-                "Fetch newest N messages per folder and refresh stale tokens every 24h.",
+                "Checks fetch the first page. Use Load older in a folder for more. Keep-Alive refreshes stale tokens every 24h.",
                 div()
                     .h_flex()
                     .flex_wrap()
@@ -313,6 +314,7 @@ pub fn render_settings_view(
                                 .child(sync)
                                 .child(oauth)
                                 .child(security)
+                                .child(shortcuts(cx))
                                 .child(div().h(tail).flex_shrink_0()),
                         ),
                 ),
@@ -424,4 +426,42 @@ fn notifications_section(view: &OutlookAppView, cx: &mut Context<OutlookAppView>
         ],
         cx,
     )
+}
+
+fn shortcuts(cx: &App) -> Div {
+    use crate::keybindings::primary_mod_label;
+    let entries = [
+        ("Commands and account switcher", primary_mod_label("K")),
+        (
+            "Focus the account filter or search box",
+            primary_mod_label("F"),
+        ),
+        (
+            "Search saved mail for this account",
+            primary_mod_label("Shift+F"),
+        ),
+        ("Focus search results", "F6".into()),
+        ("Move through messages or results", "↑ / ↓".into()),
+        ("Open on a narrow screen", "Enter".into()),
+        ("Switch between visible accounts", "Alt+↑ / Alt+↓".into()),
+        ("Check current account", primary_mod_label("R")),
+        ("Reply", primary_mod_label("Shift+R")),
+        ("Copy the message", primary_mod_label("Shift+C")),
+        ("Close a menu or leave a filter", "Esc".into()),
+    ];
+    let rows = entries
+        .into_iter()
+        .map(|(label, key)| {
+            div()
+                .h_flex()
+                .flex_wrap()
+                .justify_between()
+                .items_center()
+                .text_sm()
+                .child(label)
+                .child(ui::keycap(key, cx))
+                .into_any_element()
+        })
+        .collect();
+    ui::section("Keyboard shortcuts", rows, cx)
 }

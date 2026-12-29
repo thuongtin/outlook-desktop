@@ -56,6 +56,8 @@ pub struct RotateTokensInput<'a> {
 pub struct Store {
     writer: Arc<Mutex<Connection>>,
     reader: Arc<Mutex<Connection>>,
+    // A slow FTS scan must not queue foreground reads behind its mutex.
+    search_reader: Arc<Mutex<Connection>>,
     crypto: VaultCrypto,
 }
 
@@ -82,10 +84,16 @@ impl Store {
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         configure_connection(&reader, false)?;
+        let search_reader = Connection::open_with_flags(
+            db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        configure_connection(&search_reader, false)?;
 
         Ok(Self {
             writer: Arc::new(Mutex::new(writer)),
             reader: Arc::new(Mutex::new(reader)),
+            search_reader: Arc::new(Mutex::new(search_reader)),
             crypto,
         })
     }
@@ -98,13 +106,20 @@ impl Store {
         let shared = Arc::new(Mutex::new(conn));
         Ok(Self {
             writer: shared.clone(),
-            reader: shared,
+            reader: shared.clone(),
+            search_reader: shared,
             crypto,
         })
     }
 
     pub(crate) fn writer_conn(&self) -> MutexGuard<'_, Connection> {
         self.writer.lock().expect("store writer mutex poisoned")
+    }
+
+    pub(crate) fn search_conn(&self) -> MutexGuard<'_, Connection> {
+        self.search_reader
+            .lock()
+            .expect("store search mutex poisoned")
     }
 
     pub(crate) fn reader_conn(&self) -> MutexGuard<'_, Connection> {

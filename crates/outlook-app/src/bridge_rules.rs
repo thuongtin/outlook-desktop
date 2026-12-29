@@ -57,6 +57,7 @@ impl TestMailSource for Store {
 
 pub struct TestRow {
     pub message_id: i64,
+    pub account_id: i64,
     pub subject: String,
     pub sender: String,
     pub received_at: i64,
@@ -85,6 +86,7 @@ pub fn run_test(
         };
         rows.push(TestRow {
             message_id: mail.id,
+            account_id: mail.account_id,
             truth: compiled.eval(&input),
             conditions: compiled.explain(&input).iter().map(|c| c.truth).collect(),
             has_body: found.body_text.is_some(),

@@ -19,6 +19,7 @@ mod file_dialog;
 mod icon_tests;
 mod import_state;
 mod keybindings;
+mod mailbox_window;
 mod notifications;
 mod palette;
 mod rule_tree;
@@ -84,6 +85,11 @@ fn parse_launch_options() -> LaunchOptions {
             }
             "--test-vault" => {
                 opts.use_test_vault = true;
+            }
+            "--demo-history" => {
+                opts.demo_history = true;
+                opts.use_test_vault = true;
+                opts.demo_seed = true;
             }
             "--demo-seed" => {
                 opts.demo_seed = true;
@@ -379,6 +385,10 @@ fn main() -> anyhow::Result<()> {
     }
 
     let opts = parse_launch_options();
+    anyhow::ensure!(
+        !opts.demo_history || opts.db_path.is_none(),
+        "--demo-history requires an in-memory store. Omit --db."
+    );
     let crypto = if opts.use_test_vault {
         VaultCrypto::from_provider(&InMemoryKeyProvider::from_bytes([0x5A; 32]))?
     } else {
@@ -406,6 +416,9 @@ fn main() -> anyhow::Result<()> {
 
     if opts.demo_seed {
         seed_demo_data(&store);
+        if opts.demo_history {
+            demo_bodies::history(&store)?;
+        }
         if let Some(state) = &opts.demo_telegram {
             bridge::seed_demo_telegram(&store, state);
         }

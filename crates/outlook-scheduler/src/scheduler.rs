@@ -11,8 +11,12 @@ use tokio::sync::{broadcast, watch};
 
 use crate::limiter::ConcurrencyLimiter;
 use crate::sync::AccountSyncEngine;
+use crate::sync::history::FolderRequest;
 
 const KEEPALIVE_STALE_MS: i64 = 24 * 60 * 60 * 1000;
+// Enough for 500 cached rows at the default sync_top, with a hard stop
+// even when a server keeps returning duplicates behind fresh cursors.
+const MAX_REPLAY_PAGES: usize = 32;
 
 #[derive(Debug, Clone)]
 pub enum SchedulerEvent {
@@ -22,6 +26,7 @@ pub enum SchedulerEvent {
         in_flight_accounts: usize,
     },
     AccountChecked(CheckSummary),
+    FolderSynced(Vec<NewMessageNotice>),
     BatchAccountChecked,
     BatchFinished {
         ok: usize,
@@ -301,19 +306,51 @@ impl MailScheduler {
         res
     }
 
-    /// Synchronizes a specific non-Inbox folder under the shared concurrency limiter.
+    pub async fn load_older(
+        &self,
+        account_id: i64,
+        folder_id: i64,
+        restart: bool,
+    ) -> Result<usize, String> {
+        let request = if restart {
+            FolderRequest::Restart
+        } else {
+            FolderRequest::Older
+        };
+        self.fetch_folder(account_id, folder_id, request).await
+    }
+
+    /// Refresh only the selected folder's head.
     pub async fn sync_folder(&self, account_id: i64, folder_id: i64) -> Result<usize, String> {
+        self.fetch_folder(account_id, folder_id, FolderRequest::Refresh)
+            .await
+    }
+
+    async fn fetch_folder(
+        &self,
+        account_id: i64,
+        folder_id: i64,
+        request: FolderRequest,
+    ) -> Result<usize, String> {
         let top = self.store.load_settings().map(|s| s.sync_top).unwrap_or(25);
-        let permit = self.limiter.acquire().await;
-        self.emit_progress();
-        let exec_now_ms = (self.clock)();
-        let res = self
-            .engine
-            .sync_folder(account_id, folder_id, top, exec_now_ms)
-            .await;
-        drop(permit);
-        self.emit_progress();
-        res
+        for _ in 0..MAX_REPLAY_PAGES {
+            let permit = self.limiter.acquire().await;
+            self.emit_progress();
+            let result = self
+                .engine
+                .folder_page(account_id, folder_id, top, (self.clock)(), request)
+                .await;
+            drop(permit);
+            self.emit_progress();
+            let page = result.inspect_err(|_| {
+                let _ = self.events.send(SchedulerEvent::FolderSynced(Vec::new()));
+            })?;
+            if request != FolderRequest::Older || !page.replay {
+                let _ = self.events.send(SchedulerEvent::FolderSynced(page.notices));
+                return Ok(page.inserted);
+            }
+        }
+        Ok(0)
     }
 
     /// Daily keep-alive refresh for OK accounts whose last refresh is older than 24h,

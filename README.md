@@ -4,20 +4,27 @@
 
 ## Tải bản phát hành (Releases)
 
-Tải bản dựng sẵn tại [GitHub Releases](https://github.com/thuongtin/outlook-desktop/releases):
+Chọn [Windows x64 v0.5.0](https://github.com/thuongtin/outlook-desktop/releases/tag/v0.5.0) hoặc [macOS Apple Silicon v0.4.0](https://github.com/thuongtin/outlook-desktop/releases/tag/v0.4.0). Đợt cập nhật v0.5.0 chỉ dành cho Windows.
 
-- **macOS (Apple Silicon arm64)**: `Outlook-Desktop-v0.4.0-macos-arm64.dmg` (đã ký mã và công chứng Apple). Mở tệp `.dmg` và kéo **Outlook Desktop.app** vào thư mục **Applications**.
-- **Windows (x64)**: `Outlook-Desktop-v0.4.0-windows-x64.zip` (chưa ký mã số / unsigned). Giải nén toàn bộ vào một thư mục cố định và chạy `outlook-desktop.exe`; giữ `outlook-mcp.exe` nằm cùng thư mục.
-  - **Lưu ý Windows SmartScreen**: Do bản Windows chưa có chứng chỉ ký mã thương mại, Windows Defender SmartScreen có thể hiển thị cảnh báo "Windows protected your PC" khi mở lần đầu. Bấm **More info** rồi chọn **Run anyway** để chạy ứng dụng.
+- **macOS (Apple Silicon arm64)** dùng [Outlook-Desktop-v0.4.0-macos-arm64.dmg](https://github.com/thuongtin/outlook-desktop/releases/download/v0.4.0/Outlook-Desktop-v0.4.0-macos-arm64.dmg) đã ký mã và công chứng Apple. Mở tệp `.dmg` và kéo **Outlook Desktop.app** vào thư mục **Applications**.
+- **Windows (x64)** dùng [Outlook-Desktop-v0.5.0-windows-x64.zip](https://github.com/thuongtin/outlook-desktop/releases/download/v0.5.0/Outlook-Desktop-v0.5.0-windows-x64.zip). Giải nén toàn bộ vào một thư mục cố định và chạy `outlook-desktop.exe`. Giữ `outlook-mcp.exe` nằm cùng thư mục.
+  - **Trước khi nâng cấp**, thoát ứng dụng và các công cụ đang dùng MCP. Sao lưu `mailbox.db`, các tệp phụ `-wal`, `-shm`, `-journal` nếu có và `vault.dpapi` trong `%LOCALAPPDATA%\OutlookDesktop` vào thư mục riêng được bảo vệ. Nếu dùng `--db`, sao lưu tệp đã chọn cùng các tệp phụ và giữ khóa tại vị trí mặc định.
+  - Bản Windows chưa ký mã nên SmartScreen có thể cảnh báo. Hãy kiểm tra nguồn tải và mã SHA-256 trước khi chạy.
   - **Thông báo trên Windows**: Ứng dụng dùng WinRT Toast với AppUserModelID `ThuongTin.OutlookDesktop`. Khi chạy tệp `.exe` rời chưa cài đặt, Windows có thể không hiển thị toast cho đến khi tạo lối tắt (shortcut) trong Start Menu có gắn AppUserModelID `ThuongTin.OutlookDesktop` (xem hướng dẫn chi tiết trong tệp `README.txt` đi kèm gói `.zip` hoặc mục Thông báo hệ thống bên dưới).
-- Đối chiếu mã kiểm tra toàn vẹn bằng tệp `SHA256SUMS.txt` đi kèm bản phát hành:
+- Đối chiếu mã SHA-256 bằng tệp `SHA256SUMS.txt` của đúng bản phát hành [Windows](https://github.com/thuongtin/outlook-desktop/releases/download/v0.5.0/SHA256SUMS.txt) hoặc [macOS](https://github.com/thuongtin/outlook-desktop/releases/download/v0.4.0/SHA256SUMS.txt).
   ```bash
   # macOS / Linux
   shasum -a 256 --ignore-missing -c SHA256SUMS.txt
 
   # Windows PowerShell
-  Get-FileHash .\Outlook-Desktop-v0.4.0-windows-x64.zip -Algorithm SHA256
+  Get-FileHash .\Outlook-Desktop-v0.5.0-windows-x64.zip -Algorithm SHA256
   ```
+
+### Điểm mới trên Windows v0.5.0
+
+Trong Mailbox, cuộn gần cuối thư mục hoặc bấm **Load older** để đọc tiếp thư đã lưu rồi tải lịch sử Graph hoặc IMAP. **Ctrl+Shift+F** tìm thư trong tài khoản đang đọc. **F6** chuyển tới danh sách kết quả và **Enter** mở thư. **Ctrl+Shift+R** mở nháp trả lời cả ở cửa sổ hẹp.
+
+Phần nghiên cứu [Rattle và AnTT](crates/outlook-core/pagination/) kiểm tra hợp đồng của tám hàm phân trang. Phạm vi chứng minh không bao gồm bước chuyển sang Rust, giao diện, mạng, SQLite hoặc tệp thực thi.
 
 ## Ảnh chụp màn hình
 

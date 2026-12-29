@@ -1,6 +1,6 @@
 //! Schema V3: outgoing (reply) messages. Additive, so 0.2.1 ignores the table.
 
-use rusqlite::Connection;
+use rusqlite::Transaction;
 
 const SCHEMA_V3: &str = r#"
 CREATE TABLE IF NOT EXISTS outgoing_messages (
@@ -26,15 +26,13 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_outgoing_request
   ON outgoing_messages(client_request_id) WHERE client_request_id IS NOT NULL;
 "#;
 
-/// Creates the V3 tables and records the version in one transaction.
-pub(crate) fn migrate_v3(conn: &Connection) -> rusqlite::Result<()> {
-    let tx = conn.unchecked_transaction()?;
+pub(crate) fn migrate_v3(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     tx.execute_batch(SCHEMA_V3)?;
     tx.execute(
         "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', '3')",
         [],
     )?;
-    tx.commit()
+    Ok(())
 }
 
 #[cfg(test)]

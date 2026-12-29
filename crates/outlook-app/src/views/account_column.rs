@@ -20,7 +20,7 @@ pub const COLUMN_W: f32 = 244.;
 /// Below this window width the column replaces the message list on demand.
 pub const COLUMN_FROM: f32 = 1000.;
 
-const ROW_H: f32 = 30.;
+const ROW_H: f32 = 46.;
 
 /// Positions in `view.accounts` that pass the status and text filters.
 pub fn matching(view: &OutlookAppView, cx: &App) -> Vec<usize> {
@@ -103,7 +103,8 @@ pub fn render_account_column(
                             .xsmall()
                             .icon(Icon::empty().path("icons/x.svg"))
                             .tooltip("Back to messages (Esc)")
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.focus_handle.focus(window, cx);
                                 this.mailbox_picker_open = false;
                                 cx.notify();
                             })),
@@ -139,7 +140,11 @@ pub fn render_account_column(
                     .py_3()
                     .text_xs()
                     .text_color(muted)
-                    .child("No accounts match this filter."),
+                    .child(if view.accounts.is_empty() {
+                        "Open Accounts to add your first mailbox."
+                    } else {
+                        "No accounts match this filter."
+                    }),
             )
         })
 }
@@ -256,7 +261,10 @@ fn boxed(row: impl IntoElement) -> AnyElement {
 fn all_row(view: &OutlookAppView, cx: &mut Context<OutlookAppView>) -> AnyElement {
     let total: u32 = view.accounts.iter().map(|a| a.unread_count).sum();
     let row = row_shell("column-all".into(), view.selected_account_id.is_none(), cx)
-        .on_click(cx.listener(|this, _, _, cx| this.select_mailbox_scope(None, cx)))
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.focus_handle.focus(window, cx);
+            this.select_mailbox_scope(None, cx)
+        }))
         .child(
             Icon::empty()
                 .path("icons/inbox.svg")
@@ -284,7 +292,7 @@ fn account_row(
     let account = view.accounts.get(at)?;
     let id = account.id;
     let muted = cx.theme().muted_foreground;
-    let (local, domain) = short_email(&account.email);
+    let email = account.email.clone();
     let tip = SharedString::from(format!(
         "{}\n{} · {}",
         account.email,
@@ -297,18 +305,31 @@ fn account_row(
         cx,
     )
     .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-    .on_click(cx.listener(move |this, _, _, cx| this.select_mailbox_scope(Some(id), cx)))
+    .on_click(cx.listener(move |this, _, window, cx| {
+        this.focus_handle.focus(window, cx);
+        this.select_mailbox_scope(Some(id), cx)
+    }))
     .child(ui::status_dot(account.status, cx))
     .child(
         div()
-            .h_flex()
+            .v_flex()
             .flex_1()
             .min_w_0()
-            .items_center()
-            .gap_1()
             .overflow_hidden()
-            .child(div().min_w_0().text_sm().truncate().child(local.to_owned()))
-            .child(div().text_xs().text_color(muted).child(domain)),
+            .child(
+                div()
+                    .text_sm()
+                    .truncate()
+                    .when(view.selected_account_id == Some(id), |el| {
+                        el.font_semibold()
+                    })
+                    .child(email),
+            )
+            .child(div().text_xs().text_color(muted).truncate().child(format!(
+                "{} · {}",
+                account.protocol.label(),
+                account.status.label()
+            ))),
     )
     .when(account.unread_count > 0, |el| {
         el.child(unread(account.unread_count, cx))

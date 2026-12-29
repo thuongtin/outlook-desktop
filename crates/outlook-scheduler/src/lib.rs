@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod history_tests;
 pub mod limiter;
 pub mod rule_worker;
 pub mod scheduler;

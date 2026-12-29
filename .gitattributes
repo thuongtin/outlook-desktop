@@ -1,0 +1,2 @@
+scripts/prove-pagination.sh text eol=lf
+crates/outlook-core/pagination/** text eol=lf

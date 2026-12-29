@@ -1,7 +1,8 @@
 use gpui_kit::component::button::*;
 use gpui_kit::component::input::Input;
+use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
-use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::scroll::{ScrollableElement, Scrollbar};
 use gpui_kit::component::*;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -10,7 +11,7 @@ use outlook_core::parse_search_query;
 use crate::feedback::Copied;
 use crate::keybindings::{
     AutocompleteAccept, AutocompleteClose, AutocompleteConfirm, AutocompleteSelectDown,
-    AutocompleteSelectUp, CTX_SEARCH_AC, primary_mod_label,
+    AutocompleteSelectUp, CTX_SEARCH_AC, MailDown, MailOpen, MailUp, primary_mod_label,
 };
 use crate::state::OutlookAppView;
 use crate::ui;
@@ -22,7 +23,11 @@ pub fn render_search_view(
     window: &mut Window,
     cx: &mut Context<OutlookAppView>,
 ) -> AnyElement {
-    let list_w = if f32::from(window.viewport_size().width) >= 1180. {
+    let width = f32::from(window.viewport_size().width);
+    let compact = width < 780.;
+    let list_w = if compact {
+        width - super::shell::RAIL_W
+    } else if width >= 1180. {
         420.
     } else {
         320.
@@ -33,89 +38,117 @@ pub fn render_search_view(
 
     let selected = view
         .search_selected_id
-        .and_then(|id| view.search_results.iter().find(|m| m.id == id))
-        .cloned();
+        .and_then(|id| view.search_results.iter().find(|m| m.id == id));
 
-    let mut list_col = div().v_flex().gap_1().p_2();
-    if view.search_results.is_empty() {
-        list_col =
-            list_col.child(div().p_6().text_sm().text_color(muted).child(
-                "No local matches. Type a query and click 'Search Local' or 'Search Server'.",
-            ));
+    let list_col = if view.search_results.is_empty() {
+        let hint = if view.search_pending || view.search_running_server {
+            "Searching…"
+        } else if view.search_failed {
+            "Could not read saved mail. Choose Search Local to retry."
+        } else {
+            "No matches. Try fewer words or change the account and filters."
+        };
+        div().p_6().text_sm().text_color(muted).child(hint)
     } else {
-        for msg in &view.search_results {
-            let mid = msg.id;
-            let is_sel = view.search_selected_id == Some(mid);
-            let from_server = view.search_server_ids.contains(&mid);
-            let card = div()
-                .id(SharedString::from(format!("sr-{mid}")))
-                .v_flex()
-                .px_3()
-                .py_2()
-                .gap_0p5()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.search_selected_id = Some(mid);
-                    cx.notify();
-                }));
-            let sender = if msg.sender_name.is_empty() {
-                &msg.sender_email
-            } else {
-                &msg.sender_name
-            };
-            let card =
-                ui::list_row(card, is_sel, cx)
-                    .child(
-                        div()
-                            .h_flex()
-                            .items_center()
-                            .gap_2()
-                            .min_w_0()
+        let results = uniform_list(
+            "saved-results",
+            view.search_results.len(),
+            cx.processor(move |view, range: std::ops::Range<usize>, _, cx| {
+                range
+                    .filter_map(|i| view.search_results.get(i))
+                    .map(|msg| {
+                        let (aid, fid) = (msg.account_id, msg.folder_id);
+                        let mid = msg.id;
+                        let is_sel = view.search_selected_id == Some(mid);
+                        let from_server = view.search_server_ids.contains(&mid);
+                        let card = div()
+                            .id(SharedString::from(format!("sr-{mid}")))
+                            .v_flex()
+                            .w_full()
+                            .h(px(78.))
+                            .justify_center()
+                            .px_3()
+                            .py_2()
+                            .gap_0p5()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.results_focus.focus(window, cx);
+                                if compact {
+                                    this.open_search_result_in_mailbox(aid, fid, mid, cx);
+                                    return;
+                                }
+                                this.search_selected_id = Some(mid);
+                                cx.notify();
+                            }));
+                        let sender = if msg.sender_name.is_empty() {
+                            &msg.sender_email
+                        } else {
+                            &msg.sender_name
+                        };
+                        ui::list_row(card, is_sel, cx)
                             .child(
                                 div()
-                                    .flex_1()
+                                    .h_flex()
+                                    .items_center()
+                                    .gap_2()
                                     .min_w_0()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_xs()
+                                            .truncate()
+                                            .child(format!("{sender} · {}", msg.account_email)),
+                                    )
+                                    .child(
+                                        div().flex_shrink_0().text_xs().text_color(muted).child(
+                                            format!(
+                                                "{} · {}",
+                                                if from_server { "Server" } else { "Local" },
+                                                format_relative_ts(Some(msg.received_at))
+                                                    .trim_end_matches(" ago")
+                                            ),
+                                        ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_sm()
+                                            .font_semibold()
+                                            .truncate()
+                                            .child(msg.subject.clone()),
+                                    )
+                                    .when_some(msg.otp_code.clone(), |el, otp| {
+                                        el.child(ui::code_chip(otp, cx))
+                                    }),
+                            )
+                            .child(
+                                div()
                                     .text_xs()
+                                    .text_color(muted)
                                     .truncate()
-                                    .child(format!("{sender} · {}", msg.account_email)),
+                                    .child(msg.snippet.clone()),
                             )
-                            .child(div().flex_shrink_0().text_xs().text_color(muted).child(
-                                format!(
-                                    "{} · {}",
-                                    if from_server { "Server" } else { "Local" },
-                                    format_relative_ts(Some(msg.received_at))
-                                        .trim_end_matches(" ago")
-                                ),
-                            )),
-                    )
-                    .child(
-                        div()
-                            .h_flex()
-                            .items_center()
-                            .gap_2()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_sm()
-                                    .font_semibold()
-                                    .truncate()
-                                    .child(msg.subject.clone()),
-                            )
-                            .when_some(msg.otp_code.clone(), |el, otp| {
-                                el.child(ui::code_chip(otp, cx))
-                            }),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .truncate()
-                            .child(msg.snippet.clone()),
-                    );
-            list_col = list_col.child(card);
-        }
-    }
+                    })
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .track_scroll(&view.search_scroll)
+        .size_full();
+        div()
+            .size_full()
+            .relative()
+            .overflow_hidden()
+            .child(results)
+            .child(Scrollbar::vertical(&view.search_scroll))
+    };
 
     let preview = if let Some(msg) = selected {
         let aid = msg.account_id;
@@ -168,11 +201,27 @@ pub fn render_search_view(
 
     let raw_query = view.search_input.read(cx).value().to_string();
     let parsed_query = parse_search_query(&raw_query);
-    let latency_label = view
-        .search_last_ms
-        .map(|ms| format!("{ms}ms"))
-        .unwrap_or_default();
+    let latency_label = if view.search_pending {
+        "Searching…".into()
+    } else {
+        view.search_last_ms
+            .map(|ms| {
+                format!(
+                    "{}{} · {ms} ms",
+                    view.search_results.len(),
+                    if view.search_results.len() >= 150 {
+                        "+"
+                    } else {
+                        ""
+                    }
+                )
+            })
+            .unwrap_or_default()
+    };
 
+    let show_suggestions = view.search_autocomplete.open
+        && view.search_input.focus_handle(cx).is_focused(window)
+        && !view.search_autocomplete.suggestions.is_empty();
     let mut search_bar_wrap = div()
         .id("search-input-ac-host")
         .relative()
@@ -206,10 +255,40 @@ pub fn render_search_view(
                 .bg(ui::field_fill(cx)),
         );
 
-    if view.search_autocomplete.open {
+    if show_suggestions {
         search_bar_wrap = search_bar_wrap.key_context(CTX_SEARCH_AC);
     }
 
+    let scope_label = view
+        .search_account_id
+        .and_then(|id| view.accounts.iter().find(|a| a.id == id))
+        .map(|a| a.email.clone())
+        .unwrap_or_else(|| "All accounts".into());
+    let weak = cx.weak_entity();
+    let scope = Button::new("sr-scope")
+        .small()
+        .secondary()
+        .label(scope_label)
+        .dropdown_caret(true)
+        .dropdown_menu(move |mut menu, _, cx| {
+            if let Some(entity) = weak.upgrade() {
+                let view = entity.read(cx);
+                for (id, name) in std::iter::once((None, "All accounts".to_owned()))
+                    .chain(view.accounts.iter().map(|a| (Some(a.id), a.email.clone())))
+                {
+                    let weak = weak.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(name)
+                            .checked(id == view.search_account_id)
+                            .on_click(move |_, _, cx| {
+                                let _ =
+                                    weak.update(cx, |this, cx| this.change_search_account(id, cx));
+                            }),
+                    );
+                }
+            }
+            menu
+        });
     let mut page = div()
         .v_flex()
         .size_full()
@@ -233,7 +312,7 @@ pub fn render_search_view(
                             Button::new("sr-local-btn")
                                 .secondary()
                                 .small()
-                                .label("Search Local")
+                                .label(if compact {"Local"} else {"Search Local"})
                                 .tooltip(format!(
                                     "Search this computer. {} focus · Tab accept · Esc close",
                                     primary_mod_label("F")
@@ -244,12 +323,8 @@ pub fn render_search_view(
                                         this.backend.record_recent_search(q.trim());
                                     }
                                     this.search_autocomplete.close();
-                                    this.search_generation = this.search_generation.wrapping_add(1);
-                                    this.search_running_server = false;
-                                    this.server_search_query = None;
-                                    this.server_search_hits.clear();
-                                    this.search_server_ids.clear();
-                                    this.run_timed_local_search(cx);
+                                    this.reset_server_search();
+                                    this.refresh_local_search(cx);
                                     cx.notify();
                                 })),
                         )
@@ -257,7 +332,8 @@ pub fn render_search_view(
                             Button::new("sr-server-btn")
                                 .primary()
                                 .small()
-                                .label(if view.search_running_server {
+                                .disabled(view.search_running_server)
+                                .label(if compact {"Server"} else if view.search_running_server {
                                     "Searching Server..."
                                 } else {
                                     "Search Server"
@@ -306,17 +382,14 @@ pub fn render_search_view(
                         .items_center()
                         .flex_wrap()
                         .gap_2()
+                        .child(scope)
                         .child(ui::toggle(
                             Button::new("sr-flt-otp")
                                 .small()
-                                .label(if view.search_otp_only {
-                                    "OTP / High Priority: ON"
-                                } else {
-                                    "OTP / High Priority"
-                                })
+                                .label("OTP / High")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.search_otp_only = !this.search_otp_only;
-                                    this.run_timed_local_search(cx);
+                                    this.refresh_local_search(cx);
                                     cx.notify();
                                 })),
                             view.search_otp_only,
@@ -325,14 +398,10 @@ pub fn render_search_view(
                         .child(ui::toggle(
                             Button::new("sr-flt-unread")
                                 .small()
-                                .label(if view.search_unread_only {
-                                    "Unread Only: ON"
-                                } else {
-                                    "Unread Only"
-                                })
+                                .label("Unread")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.search_unread_only = !this.search_unread_only;
-                                    this.run_timed_local_search(cx);
+                                    this.refresh_local_search(cx);
                                     cx.notify();
                                 })),
                             view.search_unread_only,
@@ -341,14 +410,10 @@ pub fn render_search_view(
                         .child(ui::toggle(
                             Button::new("sr-flt-att")
                                 .small()
-                                .label(if view.search_has_attachments {
-                                    "Has Attachments: ON"
-                                } else {
-                                    "Has Attachments"
-                                })
+                                .label("Attachments")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.search_has_attachments = !this.search_has_attachments;
-                                    this.run_timed_local_search(cx);
+                                    this.refresh_local_search(cx);
                                     cx.notify();
                                 })),
                             view.search_has_attachments,
@@ -371,16 +436,23 @@ pub fn render_search_view(
                 .overflow_hidden()
                 .child(
                     div()
+                        .id("results-panel")
+                        .key_context("MailResults")
+                        .track_focus(&view.results_focus)
+                        .on_action(cx.listener(|this,_:&MailUp,_,cx|this.step_result(-1,cx)))
+                        .on_action(cx.listener(|this,_:&MailDown,_,cx|this.step_result(1,cx)))
+                        .on_action(cx.listener(|this,_:&MailOpen,_,cx|this.step_result(0,cx)))
+                        .when(view.results_focus.is_focused(window),|el|el.border_1())
                         .w(px(list_w))
                         .flex_shrink_0()
                         .h_full()
                         .min_h_0()
                         .border_r_1()
-                        .border_color(border)
-                        .overflow_y_scrollbar()
+                        .border_color(if view.results_focus.is_focused(window) {ui::color(ui::palette(cx).ring)} else {border})
+                        .overflow_hidden()
                         .child(list_col),
                 )
-                .child(
+                .when(!compact,|el|el.child(
                     div()
                         .flex_1()
                         .h_full()
@@ -388,10 +460,10 @@ pub fn render_search_view(
                         .min_h_0()
                         .overflow_y_scrollbar()
                         .child(preview),
-                ),
+                )),
         );
 
-    if view.search_autocomplete.open {
+    if show_suggestions {
         page = page.child(
             div()
                 .absolute()
@@ -409,4 +481,30 @@ pub fn render_search_view(
     }
 
     page.into_any_element()
+}
+
+impl OutlookAppView {
+    fn step_result(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if self.search_results.is_empty() {
+            return;
+        }
+        let i = self
+            .search_results
+            .iter()
+            .position(|m| Some(m.id) == self.search_selected_id)
+            .map(|i| {
+                i.saturating_add_signed(delta)
+                    .min(self.search_results.len() - 1)
+            })
+            .unwrap_or(0);
+        let msg = &self.search_results[i];
+        if delta == 0 {
+            self.open_search_result_in_mailbox(msg.account_id, msg.folder_id, msg.id, cx);
+        } else {
+            self.search_selected_id = Some(msg.id);
+            self.search_scroll
+                .scroll_to_item(i, ScrollStrategy::Nearest);
+            cx.notify();
+        }
+    }
 }

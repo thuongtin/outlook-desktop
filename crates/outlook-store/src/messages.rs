@@ -39,6 +39,14 @@ pub struct NewStoredMessage {
     pub size_bytes: usize,
 }
 
+#[derive(Default)]
+pub struct FolderPageOptions {
+    /// Refresh replaces cached metadata. History replays may contain stale flags.
+    pub refresh_metadata: bool,
+    /// Only the monitored head of an established account competes with a poll.
+    pub detect_arrivals: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct UpdateMessageBodyInput {
     pub message_id: i64,
@@ -175,7 +183,81 @@ impl Store {
         m: &NewStoredMessage,
         preserve_existing_folder: bool,
     ) -> Result<bool, StoreError> {
-        let conn = self.writer_conn();
+        Self::upsert_message_conn(&self.writer_conn(), m, preserve_existing_folder)
+    }
+
+    /// A continuation has no live arrivals, even when it replays a cached row.
+    pub fn store_history_page(&self, messages: &[NewStoredMessage]) -> Result<usize, StoreError> {
+        self.store_folder_page(messages, FolderPageOptions::default())
+            .map(|(count, _)| count)
+    }
+
+    /// Like a poll, only the writer inserting a new remote ID owns its notice.
+    /// Return indices after commit, keeping existing pending rule work intact.
+    pub fn store_folder_page(
+        &self,
+        messages: &[NewStoredMessage],
+        options: FolderPageOptions,
+    ) -> Result<(usize, Vec<usize>), StoreError> {
+        let mut conn = self.writer_conn();
+        let tx = conn.transaction()?;
+        let mut inserted = 0;
+        let mut arrivals = Vec::new();
+        // A resumed history scan can replay the whole cache. Its stale flags
+        // must not undo a read or overwrite richer metadata. Still reconcile
+        // messages previously seen in another folder (including __search__).
+        let mut cached = tx.prepare(
+            "SELECT id, folder_id, EXISTS(SELECT 1 FROM rule_eval_queue WHERE message_id = m.id)
+             FROM messages m WHERE account_id = ?1 AND remote_id = ?2",
+        )?;
+        for (index, m) in messages.iter().enumerate() {
+            if let Some((id, folder, pending)) = cached
+                .query_row(params![m.account_id, m.remote_id], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, bool>(2)?,
+                    ))
+                })
+                .optional()?
+            {
+                if options.refresh_metadata {
+                    Self::upsert_message_conn(&tx, m, false)?;
+                } else if folder != m.folder_id {
+                    tx.execute(
+                        "UPDATE messages SET folder_id = ?1 WHERE id = ?2",
+                        params![m.folder_id, id],
+                    )?;
+                }
+                // Moving a cached row into Inbox can itself fire a trigger.
+                if folder != m.folder_id && !options.detect_arrivals && !pending {
+                    tx.execute("DELETE FROM rule_eval_queue WHERE message_id = ?1", [id])?;
+                }
+                continue;
+            }
+            if Self::upsert_message_conn(&tx, m, false)? {
+                if options.detect_arrivals {
+                    arrivals.push(index);
+                } else {
+                    tx.execute(
+                        "DELETE FROM rule_eval_queue WHERE message_id =
+                         (SELECT id FROM messages WHERE account_id = ?1 AND remote_id = ?2)",
+                        params![m.account_id, m.remote_id],
+                    )?;
+                }
+                inserted += 1;
+            }
+        }
+        drop(cached);
+        tx.commit()?;
+        Ok((inserted, arrivals))
+    }
+
+    fn upsert_message_conn(
+        conn: &rusqlite::Connection,
+        m: &NewStoredMessage,
+        preserve_existing_folder: bool,
+    ) -> Result<bool, StoreError> {
         let to_json = serde_json::to_string(&m.to_recipients).unwrap_or_else(|_| "[]".into());
         let cc_json = serde_json::to_string(&m.cc_recipients).unwrap_or_else(|_| "[]".into());
         let folded = search_key(&[
@@ -217,7 +299,7 @@ impl Store {
         if inserted > 0 {
             let msg_id = conn.last_insert_rowid();
             upsert_contact_conn(
-                &conn,
+                conn,
                 &m.sender_email,
                 &m.sender_name,
                 "sender",
@@ -226,7 +308,7 @@ impl Store {
             )?;
             let mut all_rcpts = m.to_recipients.clone();
             all_rcpts.extend(m.cc_recipients.iter().cloned());
-            index_message_recipients_conn(&conn, msg_id, &all_rcpts, m.received_at)?;
+            index_message_recipients_conn(conn, msg_id, &all_rcpts, m.received_at)?;
             return Ok(true);
         }
 
@@ -266,7 +348,7 @@ impl Store {
             ],
         )?;
         upsert_contact_conn(
-            &conn,
+            conn,
             &m.sender_email,
             &m.sender_name,
             "sender",
@@ -284,7 +366,7 @@ impl Store {
             let mut all_rcpts = m.to_recipients.clone();
             all_rcpts.extend(m.cc_recipients.iter().cloned());
             if !all_rcpts.is_empty() {
-                index_message_recipients_conn(&conn, msg_id, &all_rcpts, m.received_at)?;
+                index_message_recipients_conn(conn, msg_id, &all_rcpts, m.received_at)?;
             }
         }
         Ok(false)
@@ -391,6 +473,20 @@ impl Store {
         otp_only: bool,
         limit: usize,
     ) -> Result<Vec<MessageSummary>, StoreError> {
+        self.list_message_page(account_id, folder_id, otp_only, false, None, limit)
+    }
+
+    /// The pair matches the SQL ordering. New arrivals cannot move the
+    /// boundary as they would with OFFSET, even when timestamps tie.
+    pub fn list_message_page(
+        &self,
+        account_id: Option<i64>,
+        folder_id: Option<i64>,
+        otp_only: bool,
+        inbox_only: bool,
+        before: Option<(i64, i64)>,
+        limit: usize,
+    ) -> Result<Vec<MessageSummary>, StoreError> {
         let conn = self.reader_conn();
         let capped = limit.clamp(1, 500) as i64;
         let mut sql = String::from(
@@ -410,6 +506,16 @@ impl Store {
         if let Some(fid) = folder_id {
             sql.push_str(" AND m.folder_id = ?");
             bind.push(fid.into());
+        }
+        if inbox_only {
+            sql.push_str(
+                " AND m.folder_id IN (SELECT id FROM folders WHERE well_known_role = 'inbox')",
+            );
+        }
+        if let Some((received_at, id)) = before {
+            sql.push_str(" AND (m.received_at, m.id) < (?, ?)");
+            bind.push(received_at.into());
+            bind.push(id.into());
         }
         if otp_only {
             sql.push_str(" AND (m.otp_code IS NOT NULL OR m.priority = 'high')");
@@ -524,39 +630,7 @@ impl Store {
         otp_only: bool,
         limit: usize,
     ) -> Result<Vec<MessageSummary>, StoreError> {
-        let conn = self.reader_conn();
-        let capped = limit.clamp(1, 500) as i64;
-        let sql = if otp_only {
-            r#"SELECT m.id, m.account_id, a.email, m.folder_id, m.remote_id, m.internet_message_id,
-                      m.received_at, m.first_seen_at, m.subject, m.sender_name, m.sender_email,
-                      m.snippet, m.otp_code, m.priority, m.is_read, m.has_attachments,
-                      m.size_bytes, m.body_text IS NOT NULL OR m.body_html_sanitized IS NOT NULL
-               FROM messages m
-               JOIN accounts a ON a.id = m.account_id
-               JOIN folders f ON f.id = m.folder_id
-               WHERE f.well_known_role = 'inbox'
-                 AND (m.otp_code IS NOT NULL OR m.priority = 'high')
-               ORDER BY m.received_at DESC, m.id DESC
-               LIMIT ?1"#
-        } else {
-            r#"SELECT m.id, m.account_id, a.email, m.folder_id, m.remote_id, m.internet_message_id,
-                      m.received_at, m.first_seen_at, m.subject, m.sender_name, m.sender_email,
-                      m.snippet, m.otp_code, m.priority, m.is_read, m.has_attachments,
-                      m.size_bytes, m.body_text IS NOT NULL OR m.body_html_sanitized IS NOT NULL
-               FROM messages m
-               JOIN accounts a ON a.id = m.account_id
-               JOIN folders f ON f.id = m.folder_id
-               WHERE f.well_known_role = 'inbox'
-               ORDER BY m.received_at DESC, m.id DESC
-               LIMIT ?1"#
-        };
-        let mut stmt = conn.prepare(sql)?;
-        let rows = stmt.query_map(params![capped], map_message_summary_row)?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
-        }
-        Ok(out)
+        self.list_message_page(None, None, otp_only, true, None, limit)
     }
 }
 

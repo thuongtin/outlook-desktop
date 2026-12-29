@@ -8,6 +8,13 @@ pub const CTX_SEARCH_AC: &str = "OutlookSearchAutocomplete";
 actions!(
     outlook_desktop,
     [
+        FocusResults,
+        MailUp,
+        MailDown,
+        MailOpen,
+        AccountNext,
+        AccountPrevious,
+        FindMail,
         ToggleCommandPalette,
         FocusSearchOrFilter,
         CheckCurrentAccount,
@@ -56,6 +63,23 @@ pub fn register_keybindings(cx: &mut App) {
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-shift-r", OpenReply, Some(CTX_APP)),
     ];
+
+    let mail = Some("MailList");
+    bindings.extend([
+        KeyBinding::new("f6", FocusResults, Some(CTX_APP)),
+        KeyBinding::new("up", MailUp, Some("MailResults")),
+        KeyBinding::new("down", MailDown, Some("MailResults")),
+        KeyBinding::new("enter", MailOpen, Some("MailResults")),
+        KeyBinding::new("up", MailUp, mail),
+        KeyBinding::new("down", MailDown, mail),
+        KeyBinding::new("enter", MailOpen, mail),
+        KeyBinding::new("alt-up", AccountPrevious, mail),
+        KeyBinding::new("alt-down", AccountNext, mail),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-shift-f", FindMail, mail),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-shift-f", FindMail, mail),
+    ]);
 
     // Esc inside the reply panel closes it and keeps the draft.
     for ctx in [CTX_COMPOSE, "OutlookCompose > Input"] {

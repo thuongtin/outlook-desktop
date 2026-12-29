@@ -35,6 +35,30 @@ pub fn render_message_reader(
         let selected_summary = view
             .selected_message_id
             .and_then(|mid| view.messages.iter().find(|m| m.id == mid));
+        let failed = view.body_error.is_some() && view.body_error == view.selected_message_id;
+        let status =
+            div()
+                .h_flex()
+                .items_center()
+                .gap_2()
+                .text_sm()
+                .text_color(muted)
+                .child(if failed {
+                    "Message unavailable"
+                } else {
+                    "Loading message…"
+                })
+                .when(failed, |el| {
+                    el.child(Button::new("reader-retry").small().label("Retry").on_click(
+                        cx.listener(|this, _, _, cx| {
+                            if let Some(id) = this.selected_message_id {
+                                this.body_error = None;
+                                this.backend.trigger_load_message_body(id, false);
+                                cx.notify();
+                            }
+                        }),
+                    ))
+                });
         return if let Some(m) = selected_summary {
             div()
                 .size_full()
@@ -57,9 +81,12 @@ pub fn render_message_reader(
                         .child(div().text_sm().child(selectable_plain(
                             SharedString::from(format!("preview-snippet-{}", m.id)),
                             m.snippet.clone(),
-                        ))),
+                        )))
+                        .child(status),
                 )
                 .into_any_element()
+        } else if view.selected_message_id.is_some() {
+            div().p_6().child(status).into_any_element()
         } else {
             div()
                 .v_flex()

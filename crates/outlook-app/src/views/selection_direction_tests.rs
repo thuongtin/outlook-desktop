@@ -32,15 +32,40 @@ enum Body<'a> {
 pub(super) fn open_app(
     cx: &mut TestAppContext,
 ) -> (Entity<OutlookAppView>, &mut VisualTestContext) {
+    open_with_store(cx, |_| {}, None)
+}
+
+pub(super) fn open_with_store(
+    cx: &mut TestAppContext,
+    seed: impl FnOnce(&Store),
+    mock: Option<(String, Arc<tokio::runtime::Runtime>)>,
+) -> (Entity<OutlookAppView>, &mut VisualTestContext) {
     let crypto = VaultCrypto::from_provider(&InMemoryKeyProvider::from_bytes([0x5A; 32])).unwrap();
     let store = Store::open_in_memory(crypto).unwrap();
     crate::seed_demo_data(&store);
-    let rt = Arc::new(tokio::runtime::Runtime::new().unwrap());
-    let tokens = TokenManager::new(store.clone(), OAuthEndpoints::default()).unwrap();
+    seed(&store);
+    let mut endpoints = OAuthEndpoints::default();
+    let (rt, backends) = if let Some((url, rt)) = mock {
+        endpoints.token_url = format!("{url}/token");
+        let graph = Arc::new(outlook_mail::GraphBackend::new(url).unwrap());
+        (
+            rt,
+            SyncBackends {
+                graph: graph.clone(),
+                imap: graph,
+            },
+        )
+    } else {
+        (
+            Arc::new(tokio::runtime::Runtime::new().unwrap()),
+            SyncBackends::production().unwrap(),
+        )
+    };
+    let tokens = TokenManager::new(store.clone(), endpoints).unwrap();
     let engine = Arc::new(AccountSyncEngine::new(
         store.clone(),
         tokens.clone(),
-        SyncBackends::production().unwrap(),
+        backends,
     ));
     let scheduler = MailScheduler::new(store.clone(), engine, 1);
     let replies = crate::demo_replies::controller(store.clone(), None).unwrap();

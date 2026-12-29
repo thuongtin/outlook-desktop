@@ -68,6 +68,19 @@ pub struct RemoteMessageMeta {
     pub size_bytes: usize,
 }
 
+/// Opaque continuations stay in memory. Graph URLs may contain sensitive
+/// query strings, so cursors deliberately do not implement Debug or Serialize.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub enum MessageCursor {
+    Graph(String),
+    Imap { uidvalidity: u32, through: u32 },
+}
+
+pub struct MessagePage {
+    pub messages: Vec<RemoteMessageMeta>,
+    pub next: Option<MessageCursor>,
+}
+
 #[async_trait]
 pub trait MailBackend: Send + Sync {
     async fn list_folders(
@@ -87,6 +100,26 @@ pub trait MailBackend: Send + Sync {
             .iter()
             .find(|f| f.well_known_role.as_deref() == Some("junk"))
             .cloned())
+    }
+
+    /// A bounded head read for backends without history support.
+    async fn fetch_message_page(
+        &self,
+        access_token: &SecretString,
+        email: &str,
+        folder: &RemoteFolder,
+        top: usize,
+        cursor: Option<&MessageCursor>,
+    ) -> Result<MessagePage, MailError> {
+        if cursor.is_some() {
+            return Err(MailError::Network("Unsupported continuation".into()));
+        }
+        Ok(MessagePage {
+            messages: self
+                .fetch_messages(access_token, email, folder, top)
+                .await?,
+            next: None,
+        })
     }
 
     async fn fetch_messages(

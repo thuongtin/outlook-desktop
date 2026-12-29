@@ -40,6 +40,14 @@ pub struct Draft {
     _name_sub: Subscription,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum BodyLoad {
+    #[default]
+    Idle,
+    Loading(u64),
+    Failed,
+}
+
 pub struct TestState {
     pub name: String,
     pub definition: RuleDefinition,
@@ -47,6 +55,7 @@ pub struct TestState {
     pub labels: Vec<String>,
     pub rows: Vec<TestRow>,
     pub selected: Option<i64>,
+    pub body_load: BodyLoad,
     pub from_editor: bool,
 }
 
@@ -55,6 +64,7 @@ pub struct RulesState {
     pub screen: RulesScreen,
     pub draft: Option<Draft>,
     pub test: Option<TestState>,
+    body_generation: u64,
     pub confirm_delete: Option<i64>,
     /// Add templates without the sender domain condition.
     pub any_sender: bool,
@@ -267,18 +277,24 @@ impl OutlookAppView {
             .and_then(|compiled| self.backend.test_rule(&compiled));
         match rows {
             Ok(rows) => {
-                let selected = self
-                    .rules
-                    .test
-                    .take()
-                    .and_then(|previous| previous.selected)
-                    .filter(|id| rows.iter().any(|row| row.message_id == *id));
+                // A reader download for another row can refresh this test
+                // while the expanded card still has its own request pending.
+                let previous = self.rules.test.take();
+                let selected = previous
+                    .as_ref()
+                    .and_then(|t| t.selected)
+                    .and_then(|id| rows.iter().find(|row| row.message_id == id));
+                let body_load = previous
+                    .filter(|_| selected.is_some_and(|row| !row.has_body))
+                    .map_or(BodyLoad::Idle, |t| t.body_load);
+                let selected = selected.map(|row| row.message_id);
                 self.rules.test = Some(TestState {
                     name,
                     labels: condition_labels(&definition.root),
                     definition,
                     rows,
                     selected,
+                    body_load,
                     from_editor,
                 });
                 self.rules.screen = RulesScreen::Test;
@@ -314,6 +330,18 @@ impl OutlookAppView {
                 self.rules_run_test(name, definition, false, window, cx);
             }
             Err(e) => report(Err(e), window, cx),
+        }
+    }
+
+    pub fn rules_load_body(&mut self, id: i64, cx: &mut Context<Self>) {
+        if let Some(test) = &mut self.rules.test
+            && test.selected == Some(id)
+        {
+            self.rules.body_generation = self.rules.body_generation.wrapping_add(1);
+            let request = self.rules.body_generation;
+            test.body_load = BodyLoad::Loading(request);
+            self.backend.trigger_rule_body(id, request);
+            cx.notify();
         }
     }
 

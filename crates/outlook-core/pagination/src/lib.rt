@@ -1,0 +1,107 @@
+// The same function bodies are compiled by Cargo on Windows.
+#[total]
+pub fn page_size(requested: usize) -> usize
+    ensures { result ≡ specs.batch requested }
+    ensures { 1 ≤ result × result ≤ 100 }
+{
+    if requested == 0 {
+        1
+    } else if requested > 100 {
+        100
+    } else {
+        requested
+    }
+}
+
+// Inclusive UID upper bound, independent of response order and message dates.
+// Accept only successive strictly older UIDs from a descending SEARCH result.
+#[total]
+pub fn uid_candidates(uids: &[u32], through: u32) -> Vec<u32>
+    ensures { result ≡ specs.older through uids.now }
+    ensures { specs.descending through result ≡ true }
+{
+    let mut kept = Vec::new();
+    let mut ceiling = through;
+    for &uid in uids {
+        if uid > 0 && uid <= ceiling {
+            kept.push(uid);
+            ceiling = uid - 1;
+        }
+    }
+    kept
+}
+
+// First component is the prefix to fetch, second says a suffix remains.
+#[total]
+pub fn window(available: usize, requested: usize) -> (usize, bool)
+    ensures { result.0 ≡ min available (specs.batch requested) }
+    ensures { result.1 ≡ ltb result.0 available }
+    ensures { result.0 ≤ available × (0 < available → 0 < result.0) }
+{
+    let count = page_size(requested);
+    if available > count {
+        (count, true)
+    } else {
+        (available, false)
+    }
+}
+
+#[total]
+pub fn next_uid(lowest: u32) -> u32
+    ensures { result ≡ lowest - 1 }
+    ensures { 0 < lowest → result < lowest }
+{
+    if lowest == 0 { 0 } else { lowest - 1 }
+}
+
+#[total]
+pub fn accept_link(same_origin: bool, clean: bool, repeated: bool) -> bool
+    ensures { result ≡ (same_origin && clean && not repeated) }
+{
+    same_origin && clean && !repeated
+}
+
+// Polls must not reset an ongoing backfill if the two head pages overlap.
+#[total]
+pub fn resume_history(started: bool, same_protocol: bool, overlaps: bool) -> bool
+    ensures { result ≡ (started && same_protocol && overlaps) }
+{
+    started && same_protocol && overlaps
+}
+
+// Retry the very same Graph URL within the request budget. A longer
+// throttle must be reported to the scheduler instead of sleeping here.
+#[total]
+pub fn retry_delay(status: u16, attempt: usize, budget: usize, has_hint: bool, hint: u64) -> Option<u64>
+    ensures { result ≡ specs.retry status attempt budget has_hint hint }
+    ensures { (ms : ℕ) → result ≡ Some ms → attempt < budget × ms ≤ 3000 }
+{
+    if attempt >= budget {
+        return None;
+    }
+    if status == 429 && has_hint && hint <= 3000 {
+        return Some(hint);
+    }
+    if status == 503 || status == 504 {
+        if !has_hint {
+            return Some(1000);
+        }
+        if hint < 200 {
+            return Some(200);
+        }
+        if hint > 3000 {
+            return Some(3000);
+        }
+        return Some(hint);
+    }
+    None
+}
+
+// end is exclusive. A measurement of the first row is not a scroll.
+#[total]
+pub fn prefetch(start: usize, end: usize, loaded: usize, busy: bool, failed: bool, repeated: bool) -> bool
+    ensures { result ≡ (ltb 0 start && ltb start end && leb end loaded && leb (loaded - end) 6 && not busy && not failed && not repeated) }
+    ensures { result ≡ true → (start < end × end ≤ loaded × loaded - end ≤ 6) }
+{
+    start > 0 && start < end && end <= loaded && loaded - end <= 6 && !busy && !failed && !repeated
+}

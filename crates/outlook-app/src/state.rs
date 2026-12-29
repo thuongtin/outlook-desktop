@@ -19,6 +19,7 @@ use crate::keybindings::{
     ToggleCommandPalette,
 };
 use crate::palette::{CommandPaletteState, PaletteMode};
+use crate::rules_state::{BodyLoad, RulesScreen};
 use crate::views;
 use crate::views::accounts_actions::RowMenu;
 use crate::views::confirm_delete::PendingDelete;
@@ -47,6 +48,7 @@ pub struct LaunchOptions {
     pub db_path: Option<PathBuf>,
     pub use_test_vault: bool,
     pub demo_seed: bool,
+    pub demo_history: bool,
     /// Telegram state to show with demo data: configured, rejected or unknown.
     pub demo_telegram: Option<String>,
     /// Which made-up rules screen to open, for screenshots.
@@ -79,6 +81,8 @@ pub enum ActiveLoginBanner {
         challenge: DeviceCodeChallenge,
     },
 }
+
+use crate::mailbox_window::{MailboxPages, PAGE};
 
 pub struct OutlookAppView {
     pub backend: BackendHandle,
@@ -127,8 +131,12 @@ pub struct OutlookAppView {
     pub selected_folder_id: Option<i64>,
     pub mailbox_all_folders: bool,
     pub messages: Vec<MessageSummary>,
+    pub(crate) pages: MailboxPages,
     pub selected_message_id: Option<i64>,
     pub selected_detail: Option<MessageDetail>,
+    pub body_error: Option<i64>,
+    pub mail_focus: FocusHandle,
+    pub compact_reader: bool,
     pub mailbox_otp_only: bool,
     pub body_view_mode: BodyViewMode,
 
@@ -140,9 +148,15 @@ pub struct OutlookAppView {
     pub search_autocomplete: AutocompleteState,
     pub search_ac_scroll: ScrollHandle,
     pub search_debounce_gen: u64,
+    pub search_requested: Option<String>,
     pub search_ac_debounce_gen: u64,
     pub search_ac_synced_query: String,
     pub search_ac_synced_cursor: usize,
+    pub search_scroll: UniformListScrollHandle,
+    pub results_focus: FocusHandle,
+    pub search_pending: bool,
+    pub search_failed: bool,
+    local_task: Option<Task<()>>,
     pub search_last_ms: Option<u64>,
     pub search_account_id: Option<i64>,
     pub search_otp_only: bool,
@@ -208,6 +222,16 @@ impl OutlookAppView {
             cx.observe(&account_filter_input, |this, _, cx| {
                 this.sync_account_selection(cx);
             }),
+            cx.subscribe(
+                &mailbox_account_search_input,
+                |this, _, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        this.column_scroll
+                            .scroll_to_item_strict(0, ScrollStrategy::Top);
+                        cx.notify();
+                    }
+                },
+            ),
             cx.subscribe_in(
                 &search_input,
                 window,
@@ -235,7 +259,10 @@ impl OutlookAppView {
             .map(|id| backend.list_folders(id))
             .unwrap_or_default();
         let selected_folder_id = resolve_selected_folder(&folders, None, false);
-        let messages = backend.list_messages(selected_account_id, selected_folder_id, false, 100);
+        let scope = (selected_account_id, selected_folder_id, false);
+        let initial = backend.mailbox_page(scope, None, PAGE);
+        let read_failed = initial.is_err();
+        let (messages, more) = initial.unwrap_or_default();
         let selected_message_id = messages.first().map(|m| m.id);
         let selected_detail = selected_message_id.and_then(|mid| backend.get_message_detail(mid));
         if let Some(mid) = selected_message_id
@@ -246,12 +273,6 @@ impl OutlookAppView {
         {
             backend.trigger_load_message_body(mid, false);
         }
-        let search_results = backend.search_local(&SearchQuery {
-            limit: 100,
-            ..Default::default()
-        });
-        let search_selected_id = search_results.first().map(|m| m.id);
-
         if let Some(mut rx) = backend.take_receiver() {
             cx.spawn_in(window, async move |this, cx| {
                 while let Some(note) = rx.recv().await {
@@ -302,8 +323,19 @@ impl OutlookAppView {
             selected_folder_id,
             mailbox_all_folders: false,
             messages,
+            pages: MailboxPages {
+                scope,
+                capacity: PAGE,
+                local_only: opts.demo_history,
+                read_failed,
+                more,
+                ..Default::default()
+            },
             selected_message_id,
             selected_detail,
+            body_error: None,
+            mail_focus: cx.focus_handle().tab_stop(true),
+            compact_reader: false,
             mailbox_otp_only: false,
             body_view_mode: BodyViewMode::Rich,
             search_input,
@@ -325,6 +357,7 @@ impl OutlookAppView {
             search_autocomplete: AutocompleteState::default(),
             search_ac_scroll: ScrollHandle::new(),
             search_debounce_gen: 0,
+            search_requested: None,
             search_ac_debounce_gen: 0,
             search_ac_synced_query: String::new(),
             search_ac_synced_cursor: 0,
@@ -333,12 +366,17 @@ impl OutlookAppView {
             search_otp_only: false,
             search_unread_only: false,
             search_has_attachments: false,
-            search_results,
+            search_results: Vec::new(),
+            search_scroll: UniformListScrollHandle::new(),
+            results_focus: cx.focus_handle().tab_stop(true),
+            search_pending: false,
+            search_failed: false,
+            local_task: None,
             server_search_hits: Vec::new(),
             search_server_ids: std::collections::HashSet::new(),
             search_generation: 0,
             server_search_query: None,
-            search_selected_id,
+            search_selected_id: None,
             search_running_server: false,
             settings,
             active_threads: 0,
@@ -379,7 +417,12 @@ impl OutlookAppView {
             view.search_input.update(cx, |inp, cx| {
                 inp.replace_all(sq, window, cx);
             });
-            view.run_timed_local_search(cx);
+        }
+        if opts.search_query.is_some()
+            || view.active_tab == NavTab::Search
+            || opts.open_autocomplete
+        {
+            view.refresh_local_search(cx);
         }
         if opts.open_autocomplete {
             view.active_tab = NavTab::Search;
@@ -428,13 +471,37 @@ impl OutlookAppView {
             self.selected_message_id = None;
             self.selected_detail = None;
         }
+        self.pages.failed.retain(|(id, _)| live_ids.contains(id));
+        if let Some(test) = &mut self.rules.test {
+            test.rows.retain(|row| live_ids.contains(&row.account_id));
+            if !test
+                .rows
+                .iter()
+                .any(|row| Some(row.message_id) == test.selected)
+            {
+                test.selected = None;
+                test.body_load = BodyLoad::Idle;
+            }
+        }
+        self.search_results
+            .retain(|m| live_ids.contains(&m.account_id));
         // Evict cached server-search hits belonging to accounts that were deleted.
         self.server_search_hits
             .retain(|m| live_ids.contains(&m.account_id));
         self.search_server_ids = self.server_search_hits.iter().map(|m| m.id).collect();
         self.sync_account_selection(cx);
         self.refresh_mailbox_data();
-        self.refresh_local_search(cx);
+        if self
+            .search_account_id
+            .is_some_and(|id| !live_ids.contains(&id))
+        {
+            self.change_search_account(None, cx);
+        } else if self.active_tab == NavTab::Search {
+            self.refresh_local_search(cx);
+        } else {
+            self.local_task = None;
+            self.search_pending = false;
+        }
         cx.notify();
     }
 
@@ -472,29 +539,21 @@ impl OutlookAppView {
         } else {
             None
         };
-        self.messages = if self.selected_account_id.is_some() {
-            self.backend.list_messages(
-                self.selected_account_id,
-                self.selected_folder_id,
-                self.mailbox_otp_only,
-                150,
-            )
-        } else {
-            self.backend
-                .list_unified_inbox_messages(self.mailbox_otp_only, 150)
-        };
+        let scope = (
+            self.selected_account_id,
+            self.selected_folder_id,
+            self.mailbox_otp_only,
+        );
+        self.reload_window(scope);
         if let Some(mid) = self.selected_message_id
             && !self.messages.iter().any(|m| m.id == mid)
         {
-            // Distinguish older search-opened messages that are outside the 150-row cap
+            // Distinguish older search-opened messages that are outside this page
             // from messages whose DB record was deleted or left the active scope.
-            let still_valid = self.backend.get_message_detail(mid).is_some_and(|d| {
-                self.selected_account_id
-                    .is_none_or(|aid| d.summary.account_id == aid)
-                    && self
-                        .selected_folder_id
-                        .is_none_or(|fid| d.summary.folder_id == fid)
-            });
+            let still_valid = self
+                .backend
+                .get_message_detail(mid)
+                .is_some_and(|d| self.in_scope(&d.summary));
             if !still_valid {
                 self.selected_message_id = None;
                 self.selected_detail = None;
@@ -502,8 +561,27 @@ impl OutlookAppView {
         }
     }
 
-    pub fn refresh_local_search(&mut self, cx: &App) {
+    pub fn change_search_account(&mut self, account: Option<i64>, cx: &mut Context<Self>) {
+        self.search_account_id = account;
+        self.reset_server_search();
+        self.search_autocomplete.close();
+        self.search_results.clear();
+        self.search_selected_id = None;
+        self.refresh_local_search(cx);
+        cx.notify();
+    }
+
+    pub fn reset_server_search(&mut self) {
+        self.search_generation = self.search_generation.wrapping_add(1);
+        self.search_running_server = false;
+        self.server_search_query = None;
+        self.server_search_hits.clear();
+        self.search_server_ids.clear();
+    }
+
+    pub fn refresh_local_search(&mut self, cx: &mut Context<Self>) {
         let q = self.search_input.read(cx).value().to_string();
+        self.search_requested = Some(q.clone());
         let normalized_q = q.trim().to_owned();
         if self.server_search_query.as_deref() != Some(normalized_q.as_str()) {
             self.server_search_hits.clear();
@@ -520,32 +598,39 @@ impl OutlookAppView {
             limit: 150,
             include_server: false,
         };
-        let mut merged = self.backend.search_local(&search_query);
-        let mut seen: std::collections::HashSet<i64> = merged.iter().map(|m| m.id).collect();
-        let candidate_ids: Vec<i64> = self
-            .server_search_hits
-            .iter()
-            .filter(|h| !seen.contains(&h.id))
-            .map(|h| h.id)
-            .collect();
-        if !candidate_ids.is_empty() {
-            let allowed = self
-                .backend
-                .filter_message_ids_matching_query(&candidate_ids, &search_query);
-            for hit in &self.server_search_hits {
-                if allowed.contains(&hit.id) && seen.insert(hit.id) {
-                    merged.push(hit.clone());
+        self.search_debounce_gen = self.search_debounce_gen.wrapping_add(1);
+        let generation = self.search_debounce_gen;
+        self.search_pending = true;
+        self.search_failed = false;
+        let hits = self.server_search_hits.clone();
+        let backend = self.backend.clone();
+        // Dropping the prior task cancels queued work. Generation also guards
+        // completions racing with edits during the debounce interval.
+        self.local_task = Some(cx.spawn(async move |this, cx| {
+            let start = std::time::Instant::now();
+            let result = cx
+                .background_executor()
+                .spawn(async move { backend.search_local(&search_query, hits) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if generation != view.search_debounce_gen {
+                    return;
                 }
-            }
-        }
-        merged.sort_by_key(|m| std::cmp::Reverse(m.received_at));
-        self.search_results = merged;
-        if self
-            .search_selected_id
-            .is_none_or(|id| !self.search_results.iter().any(|m| m.id == id))
-        {
-            self.search_selected_id = self.search_results.first().map(|m| m.id);
-        }
+                view.search_pending = false;
+                view.search_failed = result.is_err();
+                view.search_last_ms = Some(start.elapsed().as_millis() as u64);
+                view.search_results = result.unwrap_or_default();
+                if view
+                    .search_selected_id
+                    .is_none_or(|id| !view.search_results.iter().any(|m| m.id == id))
+                {
+                    view.search_selected_id = view.search_results.first().map(|m| m.id);
+                    view.search_scroll
+                        .scroll_to_item_strict(0, ScrollStrategy::Top);
+                }
+                cx.notify();
+            });
+        }));
     }
 
     pub fn open_mailbox_for_account(&mut self, account_id: i64, cx: &mut Context<Self>) {
@@ -555,6 +640,15 @@ impl OutlookAppView {
     }
 
     pub fn select_mailbox_scope(&mut self, account_id: Option<i64>, cx: &mut Context<Self>) {
+        if self.search_account_id.is_some() && self.search_account_id != account_id {
+            self.search_account_id = account_id;
+            self.reset_server_search();
+            self.local_task = None;
+            self.search_results.clear();
+            self.search_selected_id = None;
+        }
+        self.compact_reader = false;
+        self.body_error = None;
         self.selected_account_id = account_id;
         self.mailbox_picker_open = false;
         self.mailbox_all_folders = false;
@@ -577,6 +671,15 @@ impl OutlookAppView {
         message_id: i64,
         cx: &mut Context<Self>,
     ) {
+        if !self.accounts.iter().any(|a| a.id == account_id)
+            || !self.search_results.iter().any(|m| {
+                m.id == message_id && m.account_id == account_id && m.folder_id == folder_id
+            })
+        {
+            return;
+        }
+        self.mailbox_otp_only = false;
+        self.body_error = None;
         self.selected_account_id = Some(account_id);
         self.mailbox_picker_open = false;
         let folders = self.backend.list_folders(account_id);
@@ -588,6 +691,7 @@ impl OutlookAppView {
             self.mailbox_all_folders = true;
         }
         self.refresh_mailbox_data();
+        self.compact_reader = true;
         self.selected_message_id = Some(message_id);
         self.selected_detail = None;
         self.backend.trigger_load_message_body(message_id, false);
@@ -602,6 +706,34 @@ impl OutlookAppView {
         cx: &mut Context<Self>,
     ) {
         match note {
+            UiNotification::HistoryLoaded {
+                account,
+                folder,
+                result,
+            } => {
+                let key = (account, folder);
+                self.pages.loading.remove(&key);
+                if let Err(err) = result {
+                    self.pages.failed.insert(key);
+                    if self.history_key() == Some(key) && self.active_tab == NavTab::Mailbox {
+                        window.push_notification(
+                            error_toast(format!("Could not load older mail: {err}")),
+                            cx,
+                        );
+                    }
+                } else {
+                    self.pages.failed.remove(&key);
+                    if self.selected_account_id.is_none_or(|id| id == account)
+                        && self.selected_folder_id.is_none_or(|id| id == folder)
+                    {
+                        self.refresh_mailbox_data();
+                    }
+                    if self.active_tab == NavTab::Search {
+                        self.refresh_local_search(cx);
+                    }
+                }
+                cx.notify();
+            }
             UiNotification::AccountsChanged => {
                 self.refresh_from_store(cx);
             }
@@ -680,8 +812,37 @@ impl OutlookAppView {
             } => self.on_reply_finished(outgoing_id, result, window, cx),
             UiNotification::MessageDetailLoaded(detail) => {
                 self.rules_body_loaded(detail.summary.id, window, cx);
-                if self.selected_message_id == Some(detail.summary.id) {
+                if self.selected_message_id == Some(detail.summary.id)
+                    && self.in_scope(&detail.summary)
+                {
+                    self.body_error = None;
                     self.selected_detail = Some(*detail);
+                    cx.notify();
+                }
+            }
+            UiNotification::MessageBodyFailed(id) => {
+                if self.selected_message_id == Some(id) {
+                    self.body_error = Some(id);
+                    if self.active_tab == NavTab::Mailbox {
+                        window.push_notification(
+                            error_toast("Could not load message. Check the account and retry."),
+                            cx,
+                        );
+                    }
+                    cx.notify();
+                }
+            }
+            UiNotification::RuleBodyFailed {
+                message_id,
+                request,
+            } => {
+                if self.active_tab == NavTab::Rules
+                    && self.rules.screen == RulesScreen::Test
+                    && let Some(test) = &mut self.rules.test
+                    && test.selected == Some(message_id)
+                    && test.body_load == BodyLoad::Loading(request)
+                {
+                    test.body_load = BodyLoad::Failed;
                     cx.notify();
                 }
             }
@@ -701,7 +862,10 @@ impl OutlookAppView {
                     self.accounts.iter().map(|a| a.id).collect();
                 let live_results: Vec<MessageSummary> = results
                     .into_iter()
-                    .filter(|r| live_ids.contains(&r.account_id))
+                    .filter(|r| {
+                        live_ids.contains(&r.account_id)
+                            && self.search_account_id.is_none_or(|id| id == r.account_id)
+                    })
                     .collect();
                 self.search_running_server = false;
                 self.server_search_query = Some(query.trim().to_owned());
@@ -748,8 +912,22 @@ impl OutlookAppView {
 impl Render for OutlookAppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_compose(window, cx);
+        if let Some(test) = &mut self.rules.test
+            && (self.active_tab != NavTab::Rules || self.rules.screen != RulesScreen::Test)
+        {
+            test.body_load = BodyLoad::Idle;
+        }
         // Focus left on a screen that is no longer drawn would mute the app shortcuts.
-        if self.active_tab != NavTab::Accounts && self.accounts_focus.is_focused(window) {
+        if (self.active_tab != NavTab::Accounts && self.accounts_focus.is_focused(window))
+            || (self.active_tab != NavTab::Mailbox && self.mail_focus.is_focused(window))
+            || (self.active_tab != NavTab::Search
+                && (self.results_focus.is_focused(window)
+                    || self.search_input.focus_handle(cx).is_focused(window)))
+            || (self.active_tab == NavTab::Mailbox
+                && self.mail_focus.is_focused(window)
+                && f32::from(window.viewport_size().width) < 780.
+                && self.compact_reader)
+        {
             self.focus_handle.focus(window, cx);
         }
         let main_pane = match self.active_tab {
@@ -761,23 +939,58 @@ impl Render for OutlookAppView {
         };
         let bg = cx.theme().background;
 
+        let editing = |window: &Window| {
+            window
+                .context_stack()
+                .iter()
+                .any(|ctx| ctx.contains("Input"))
+        };
         let mut root = div()
             .id("outlook-app-root")
             .key_context(CTX_APP)
             .track_focus(&self.focus_handle)
+            .on_action(
+                cx.listener(|this, _: &crate::keybindings::FocusResults, window, cx| {
+                    if this.active_tab == NavTab::Search
+                        && !this.palette.open
+                        && !this.import_modal.open
+                        && this.pending_delete.is_none()
+                    {
+                        this.search_autocomplete.close();
+                        this.results_focus.focus(window, cx);
+                        cx.notify();
+                    } else {
+                        cx.propagate();
+                    }
+                }),
+            )
             .on_action(cx.listener(|this, _: &ToggleCommandPalette, window, cx| {
                 this.toggle_command_palette(window, cx);
             }))
             .on_action(cx.listener(|this, _: &FocusSearchOrFilter, window, cx| {
                 this.focus_search_or_filter(window, cx);
             }))
-            .on_action(cx.listener(|this, _: &CheckCurrentAccount, window, cx| {
-                this.check_current_account_shortcut(window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &CopyAllMessage, window, cx| {
+            .on_action(
+                cx.listener(move |this, _: &CheckCurrentAccount, window, cx| {
+                    if editing(window) {
+                        cx.propagate();
+                        return;
+                    }
+                    this.check_current_account_shortcut(window, cx);
+                }),
+            )
+            .on_action(cx.listener(move |this, _: &CopyAllMessage, window, cx| {
+                if editing(window) {
+                    cx.propagate();
+                    return;
+                }
                 this.copy_all_from_shortcut(window, cx);
             }))
-            .on_action(cx.listener(|this, _: &OpenReply, window, cx| {
+            .on_action(cx.listener(move |this, _: &OpenReply, window, cx| {
+                if editing(window) {
+                    cx.propagate();
+                    return;
+                }
                 this.reply_shortcut(window, cx);
             }))
             .on_action(cx.listener(|this, _: &DismissOverlay, window, cx| {
@@ -787,7 +1000,7 @@ impl Render for OutlookAppView {
             .size_full()
             .bg(bg)
             .relative()
-            .child(views::shell::render_top_bar(self, cx))
+            .child(views::shell::render_top_bar(self, window, cx))
             .child(
                 div()
                     .h_flex()

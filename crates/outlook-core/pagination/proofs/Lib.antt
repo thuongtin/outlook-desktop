@@ -1,0 +1,16 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto
+from std.List use append-nil, append_assoc
+
+from RattleGenerated.Prelude use List, [], refl, true, ℕ, ◌-◌, ◌∷◌, ◌≡◌
+from Rattle.pagination.specs use descending, older
+
+-- Every accepted UID is positive, within the cursor and strictly below
+-- the preceding accepted UID, even for repeated or malformed input.
+pub older-descends : (bound : ℕ) (xs : List ℕ) → descending bound (older bound xs) ≡ true
+older-descends _ [] = refl
+older-descends bound (u ∷ us) = grind (older-descends bound us, older-descends (u - 1) us)
+
+pub ruleset default_tactic = (auto, append-nil, append_assoc, older-descends)

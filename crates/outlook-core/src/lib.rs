@@ -5,6 +5,11 @@ pub mod instance_lock;
 pub mod mcp;
 pub mod model;
 pub mod otp;
+// Rattle proves the explicit branches of page_size, not usize::clamp.
+#[allow(clippy::manual_clamp)]
+pub mod pagination {
+    include!(concat!(env!("OUT_DIR"), "/pagination.rs"));
+}
 pub mod rules;
 pub mod search_query;
 pub mod secret;

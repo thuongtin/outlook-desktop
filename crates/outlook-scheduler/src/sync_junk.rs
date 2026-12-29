@@ -40,8 +40,8 @@ impl AccountSyncEngine {
         else {
             return Ok(());
         };
-        let messages = backend
-            .fetch_messages(&token.access_token, &account.email, &junk, top)
+        let page = backend
+            .fetch_message_page(&token.access_token, &account.email, &junk, top, None)
             .await?;
         let folder_id = self
             .store()
@@ -66,10 +66,12 @@ impl AccountSyncEngine {
                 .clear_other_junk_roles(account.id, folder_id)
                 .map_err(|_| JunkError::Store)?;
         }
-        for m in &messages {
+        for m in &page.messages {
             self.store_remote_meta(account.id, folder_id, m, now_ms, false)
                 .map_err(|_| JunkError::Store)?;
         }
+        self.history
+            .record_head(account.id, folder_id, token.protocol, page);
         Ok(())
     }
 

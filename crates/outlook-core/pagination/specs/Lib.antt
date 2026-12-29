@@ -1,0 +1,24 @@
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, leb, ltb, true, ℕ, ◌||◌, ◌&&◌, ◌-◌, ◌∷◌
+
+abbrev pub batch : ℕ → ℕ
+batch n = cond (ltb n 1) 1 (cond (ltb 100 n) 100 n)
+
+abbrev pub older : ℕ → List ℕ → List ℕ
+older _ [] = []
+older bound (u ∷ us) = cond (ltb 0 u && leb u bound)
+  (u ∷ older (u - 1) us) (older bound us)
+
+abbrev pub descending : ℕ → List ℕ → Bool
+descending _ [] = true
+descending bound (u ∷ us) = (ltb 0 u && leb u bound) && descending (u - 1) us
+
+abbrev pub retry : ℕ → ℕ → ℕ → Bool → ℕ → Option ℕ
+retry status attempt budget has-hint ms =
+  cond (ltb attempt budget)
+    (cond (eqb status 429 && has-hint && leb ms 3000)
+      (Some ms)
+      (cond (eqb status 503 || eqb status 504)
+        (Some (cond has-hint (cond (ltb ms 200) 200 (cond (ltb 3000 ms) 3000 ms)) 1000))
+        None))
+    None

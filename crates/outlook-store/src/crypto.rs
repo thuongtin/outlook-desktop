@@ -141,18 +141,21 @@ impl KeychainKeyProvider {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum KeyStoreRead {
     Found([u8; KEY_BYTES]),
     NotFound,
 }
 
+#[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum KeyStoreAdd {
     Added,
     Duplicate,
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn load_or_create_with_ops<R, A>(mut read_key: R, mut add_key: A) -> Result<MasterKey, VaultError>
 where
     R: FnMut() -> Result<KeyStoreRead, VaultError>,

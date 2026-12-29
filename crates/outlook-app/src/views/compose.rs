@@ -421,13 +421,17 @@ pub fn render_compose(
         .overflow_y_scroll()
         .px(px(28.))
         .child(header);
-    let editor = div().flex_shrink_0().px(px(28.)).child(
-        Textarea::new(&session.input)
-            .readonly(!row.state.is_editable() || session.busy)
-            .aria_label("Reply text")
-            .bg(crate::ui::field_fill(cx))
-            .h(editor_height(window_height)),
-    );
+    let editor = div()
+        .debug_selector(|| "reply-editor".into())
+        .flex_shrink_0()
+        .px(px(28.))
+        .child(
+            Textarea::new(&session.input)
+                .readonly(!row.state.is_editable() || session.busy)
+                .aria_label("Reply text")
+                .bg(crate::ui::field_fill(cx))
+                .h(editor_height(window_height)),
+        );
     let quote = session.quote_expanded.then(|| {
         div()
             .id("compose-quote")

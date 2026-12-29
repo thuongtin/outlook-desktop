@@ -4,7 +4,7 @@ use gpui_kit::*;
 
 use crate::keybindings::{
     CTX_PALETTE, PaletteAcceptSuggestion, PaletteClose, PaletteConfirm, PaletteSelectDown,
-    PaletteSelectUp, primary_mod_label,
+    PaletteSelectUp,
 };
 use crate::palette::{PaletteMode, PaletteSection};
 use crate::state::OutlookAppView;
@@ -173,8 +173,8 @@ pub fn render_command_palette(
                     .border_color(border)
                     .text_xs()
                     .text_color(muted)
-                    .child("↑↓ Navigate · ↵ Select · / Mail search · Esc Close")
-                    .child(format!("{} toggle", primary_mod_label("K"))),
+                    .child("↑↓ Move · ↵ Select · / Mail · Esc Close")
+                    .child("Settings › Keyboard shortcuts"),
             )
             .into_any_element()
     };

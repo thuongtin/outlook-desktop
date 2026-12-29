@@ -212,30 +212,34 @@ pub fn configure_connection(conn: &Connection, is_file_backed: bool) -> rusqlite
 }
 
 pub fn run_migrations(conn: &Connection) -> rusqlite::Result<()> {
-    conn.execute_batch(SCHEMA_V1)?;
-    let version: i64 = conn
-        .query_row(
-            "SELECT CAST(value AS INTEGER) FROM schema_meta WHERE key = 'schema_version'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap_or(1);
+    // Even the V1 index, V2 contact backfill and version markers must roll
+    // back together if a later step fails (e.g. disk full during V4).
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(SCHEMA_V1)?;
+    let version: String = tx.query_row(
+        "SELECT value FROM schema_meta WHERE key = 'schema_version'",
+        [],
+        |r| r.get(0),
+    )?;
+    let version = version.parse::<u32>().map_err(|err| {
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(err))
+    })?;
 
-    conn.execute_batch(SCHEMA_V2)?;
+    tx.execute_batch(SCHEMA_V2)?;
     if version < 2 {
-        backfill_v2_contacts(conn)?;
-        conn.execute(
+        backfill_v2_contacts(&tx)?;
+        tx.execute(
             "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', '2')",
             [],
         )?;
     }
     if version < 3 {
-        migrate_v3(conn)?;
+        migrate_v3(&tx)?;
     }
     if version < 4 {
-        migrate_v4(conn)?;
+        migrate_v4(&tx)?;
     }
-    Ok(())
+    tx.commit()
 }
 
 fn backfill_v2_contacts(conn: &Connection) -> rusqlite::Result<()> {

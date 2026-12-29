@@ -67,6 +67,12 @@ async fn mock_imap_session_authenticates_lists_and_fetches_messages() {
                     )
                     .await
                     .unwrap();
+            } else if cmd == "UID SEARCH UID 101" {
+                // UID 101 vanished between SEARCH and FETCH.
+                srv.get_mut()
+                    .write_all(format!("* SEARCH\r\n{tag} OK SEARCH completed\r\n").as_bytes())
+                    .await
+                    .unwrap();
             } else if cmd.starts_with("UID SEARCH") {
                 srv.get_mut()
                     .write_all(
@@ -239,4 +245,127 @@ fn the_junk_special_use_flag_is_read_from_the_list_flags_only() {
         r#"* LIST (\HasNoChildren \Junk) "/" "Courrier indesirable""#
     ));
     assert!(!has_junk_attribute(r#"* LIST (\HasNoChildren) "/" "Junk""#));
+}
+
+#[tokio::test]
+async fn history_uses_sparse_uid_boundaries_even_with_duplicates_and_new_arrivals() {
+    for total in [0u32, 25, 26, 78] {
+        let (stream, server) = tokio::io::duplex(16384);
+        let task = tokio::spawn(async move {
+            let mut io = BufReader::new(server);
+            let mut bound = u32::MAX;
+            let mut line = String::new();
+            let mut fetches = 0;
+            while io.read_line(&mut line).await.unwrap() > 0 {
+                let (tag, cmd) = line.trim().split_once(' ').unwrap();
+                let mut reply = String::new();
+                if cmd.starts_with("EXAMINE ") {
+                    reply.push_str("* OK [UIDVALIDITY 77] valid\r\n");
+                } else if cmd.starts_with("UID SEARCH ") {
+                    if bound == u32::MAX {
+                        assert_eq!(cmd, "UID SEARCH ALL");
+                    } else {
+                        assert_eq!(cmd, format!("UID SEARCH UID 1:{bound}"));
+                    }
+                    reply.push_str("* SEARCH");
+                    // Return unordered duplicate UIDs and an out-of-window
+                    // arrival to exercise the exclusive cursor guard.
+                    if fetches > 0 {
+                        reply.push_str(" 9999");
+                    }
+                    for n in 1..=total {
+                        let uid = n * 3;
+                        if uid <= bound {
+                            reply.push_str(&format!(" {uid} {uid}"));
+                        }
+                    }
+                    reply.push_str("\r\n");
+                } else {
+                    let set = cmd
+                        .strip_prefix("UID FETCH ")
+                        .unwrap()
+                        .split_whitespace()
+                        .next()
+                        .unwrap();
+                    let ids: Vec<_> = set.split(',').map(|s| s.parse::<u32>().unwrap()).collect();
+                    assert!(ids.len() <= 25 && ids.windows(2).all(|pair| pair[0] > pair[1]));
+                    assert!(ids[0] <= bound);
+                    bound = ids.last().unwrap() - 1;
+                    fetches += 1;
+                    for uid in ids.iter().rev() {
+                        reply.push_str(&format!("* 1 FETCH (UID {uid} FLAGS () RFC822.SIZE 5 BODY[]<0> {{5}}\r\nhello)\r\n"));
+                    }
+                }
+                reply.push_str(&format!("{tag} OK done\r\n"));
+                io.get_mut().write_all(reply.as_bytes()).await.unwrap();
+                line.clear();
+            }
+            fetches
+        });
+        let mut client = ImapClient::new(stream);
+        let mut cursor = None;
+        let mut seen = std::collections::HashSet::new();
+        loop {
+            let page = client
+                .fetch_page("INBOX", 25, cursor.as_ref())
+                .await
+                .unwrap();
+            for m in page.messages {
+                assert!(seen.insert(m.remote_id));
+            }
+            cursor = page.next;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        drop(client);
+        assert_eq!(task.await.unwrap(), total.div_ceil(25));
+        assert_eq!(
+            seen,
+            (1..=total).map(|n| format!("INBOX:77:{}", n * 3)).collect()
+        );
+    }
+}
+
+#[tokio::test]
+async fn failed_imap_fetch_retries_the_same_page_and_rejects_new_uidvalidity() {
+    let (stream, server) = tokio::io::duplex(8192);
+    let task = tokio::spawn(async move {
+        let mut io = BufReader::new(server);
+        for (prefix, body, status) in [
+            ("EXAMINE", "* OK [UIDVALIDITY 8] valid\r\n", "OK"),
+            ("UID SEARCH UID 1:7", "* SEARCH 4\r\n", "OK"),
+            ("UID FETCH 4 ", "", "NO"),
+            ("EXAMINE", "* OK [UIDVALIDITY 8] valid\r\n", "OK"),
+            ("UID SEARCH UID 1:7", "* SEARCH 4\r\n", "OK"),
+            (
+                "UID FETCH 4 ",
+                "* 1 FETCH (UID 4 FLAGS () BODY[]<0> {5}\r\nhello)\r\n",
+                "OK",
+            ),
+            ("EXAMINE", "* OK [UIDVALIDITY 9] valid\r\n", "OK"),
+        ] {
+            let mut line = String::new();
+            io.read_line(&mut line).await.unwrap();
+            let (tag, cmd) = line.split_once(' ').unwrap();
+            assert!(cmd.starts_with(prefix), "{cmd}");
+            io.get_mut()
+                .write_all(format!("{body}{tag} {status} done\r\n").as_bytes())
+                .await
+                .unwrap();
+        }
+    });
+    let mut client = ImapClient::new(stream);
+    let cursor = MessageCursor::Imap {
+        uidvalidity: 8,
+        through: 7,
+    };
+    assert!(client.fetch_page("INBOX", 25, Some(&cursor)).await.is_err());
+    let page = client.fetch_page("INBOX", 25, Some(&cursor)).await.unwrap();
+    assert_eq!(page.messages[0].remote_id, "INBOX:8:4");
+    assert!(page.next.is_none());
+    assert!(
+        matches!(client.fetch_page("INBOX",25,Some(&cursor)).await,Err(MailError::Imap(e)) if e.contains("UIDVALIDITY"))
+    );
+    task.await.unwrap();
 }

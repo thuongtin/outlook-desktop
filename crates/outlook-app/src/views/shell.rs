@@ -54,10 +54,15 @@ fn button_cover(cx: &mut Context<OutlookAppView>) -> Div {
     )
 }
 
-pub fn render_top_bar(view: &OutlookAppView, cx: &mut Context<OutlookAppView>) -> AnyElement {
+pub fn render_top_bar(
+    view: &OutlookAppView,
+    window: &Window,
+    cx: &mut Context<OutlookAppView>,
+) -> AnyElement {
     let p = ui::palette(cx);
     let muted = cx.theme().muted_foreground;
 
+    let width = f32::from(window.viewport_size().width);
     let covered = view.covers_title_bar_buttons();
     let command_cover = covered.then(|| button_cover(cx));
     let check_cover = covered.then(|| button_cover(cx));
@@ -67,7 +72,7 @@ pub fn render_top_bar(view: &OutlookAppView, cx: &mut Context<OutlookAppView>) -
         .debug_selector(|| "command-box".into())
         .occlude()
         .h_flex()
-        .w(px(480.))
+        .w(px((width - 360.).clamp(112., 480.)))
         .min_w_0()
         .h(px(30.))
         .items_center()
@@ -88,13 +93,11 @@ pub fn render_top_bar(view: &OutlookAppView, cx: &mut Context<OutlookAppView>) -
             this.open_command_palette(PaletteMode::All, window, cx);
         }))
         .child(Icon::empty().path("icons/search.svg").size_4())
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .child("Jump to account, folder or action, type / to search mail"),
-        )
+        .child(div().flex_1().min_w_0().truncate().child(if width < 840. {
+            "Commands"
+        } else {
+            "Accounts, folders and actions  ·  / Search mail"
+        }))
         .child(ui::keycap(primary_mod_label("K"), cx))
         .children(command_cover);
 
@@ -110,7 +113,7 @@ pub fn render_top_bar(view: &OutlookAppView, cx: &mut Context<OutlookAppView>) -
                     .h(px(30.))
                     .text_color(muted)
                     .icon(Icon::empty().path("icons/refresh-cw.svg"))
-                    .label("Check all")
+                    .when(width >= 580., |el| el.label("Check all"))
                     .tooltip(scheduler)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.backend.trigger_check_all();
@@ -129,8 +132,6 @@ pub fn render_top_bar(view: &OutlookAppView, cx: &mut Context<OutlookAppView>) -
         .border_color(ui::color(p.border))
         .child({
             let content = div().h_flex().size_full().items_center().gap_3();
-            #[cfg(test)]
-            let content = content.child(super::overlay_blocking_tests::title_bar_probe());
             content.child(div().flex_1()).child(command_box).child(
                 div()
                     .h_flex()
@@ -144,8 +145,12 @@ pub fn render_top_bar(view: &OutlookAppView, cx: &mut Context<OutlookAppView>) -
             )
         });
 
-    div()
-        .flex_shrink_0()
+    let frame = div().flex_shrink_0();
+    // TitleBar allocates the Windows controls outside its content slot.
+    // Probe the full frame so the close-button location is actually sampled.
+    #[cfg(test)]
+    let frame = frame.child(super::overlay_blocking_tests::title_bar_probe());
+    frame
         // The title bar is reachable while a dialog is open: a press on it must
         // not move the keyboard out of the dialog to the app behind.
         .when(covered, |el| {
@@ -262,13 +267,22 @@ fn rail_item(
 ) -> AnyElement {
     let p = ui::palette(cx);
     let active = view.active_tab == tab;
+    let label = match tab {
+        NavTab::Mailbox => "Mail",
+        NavTab::Accounts => "Accounts",
+        NavTab::Search => "Search",
+        NavTab::Rules => "Rules",
+        NavTab::Settings => "Settings",
+    };
     let tooltip: SharedString = tooltip.into();
     let tint = if active { p.accent_text } else { p.text_muted };
     div()
         .id(("rail", tab as usize))
         .relative()
-        .h_flex()
-        .size(px(40.))
+        .v_flex()
+        .w(px(54.))
+        .h(px(48.))
+        .gap_0p5()
         .items_center()
         .justify_center()
         .rounded(px(10.))
@@ -281,7 +295,8 @@ fn rail_item(
             }
         })
         .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
-        .on_click(cx.listener(move |this, _, _, cx| {
+        .on_click(cx.listener(move |this, _, window, cx| {
+            this.focus_handle.focus(window, cx);
             this.show_tab(tab, cx);
         }))
         .child(
@@ -289,6 +304,13 @@ fn rail_item(
                 .path(icon)
                 .size_5()
                 .text_color(ui::color(tint)),
+        )
+        .child(
+            div()
+                .text_size(px(11.))
+                .text_color(ui::color(tint))
+                .when(active, |el| el.font_semibold())
+                .child(label),
         )
         .when_some(badge, |el, (count, fill, text)| {
             el.child(

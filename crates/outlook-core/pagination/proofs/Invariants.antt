@@ -1,0 +1,11 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.pagination.crate.given use uid_candidates-given
+from Rattle.pagination.specs use older
+from RattleGenerated.Prelude use ◌++◌, ◌≡◌
+
+abbrev pub uid_candidates {𝓁} : uid_candidates-given {𝓁, _}
+uid_candidates = record {
+  loop-uid = λ now. now.kept ++ older now.ceiling now.uid-iterator ≡ older now.through now.uids.now;
+}

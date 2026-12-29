@@ -150,6 +150,10 @@ struct World {
 
 impl World {
     async fn new(mailbox: Mailbox) -> Self {
+        Self::with_scope(mailbox, "Mail.ReadWrite").await
+    }
+
+    async fn with_scope(mailbox: Mailbox, scope: &str) -> Self {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/token"))
@@ -157,7 +161,7 @@ impl World {
                 "access_token": "acc_junk_check",
                 "refresh_token": "M.C501_BAY_junkcheck_rot_0123456789abcdefghijklmnop",
                 "expires_in": 3600,
-                "scope": "Mail.ReadWrite"
+                "scope": scope
             })))
             .mount(&server)
             .await;
@@ -244,6 +248,62 @@ fn both() -> Mailbox {
 
 fn pair(remote_id: &str, role: &str) -> (String, String) {
     (remote_id.into(), role.into())
+}
+
+#[tokio::test]
+async fn new_imap_uids_with_an_old_date_are_claimed_once_in_inbox_and_junk() {
+    let w = World::with_scope(
+        Mailbox {
+            has_junk: true,
+            inbox: vec![meta("inbox:77:101", "baseline", "111111")],
+            ..Default::default()
+        },
+        "https://outlook.office.com/IMAP.AccessAsUser.All offline_access",
+    )
+    .await;
+    assert!(w.check().await.ok);
+    assert_eq!(w.account().protocol, outlook_core::ProtocolKind::Imap);
+    let rule = w.store.create_rule("test", "{}", None, 1000).unwrap();
+    w.store.set_rule_enabled(rule, true, 1000).unwrap();
+    {
+        let mut mailbox = w.backend.mailbox.lock().unwrap();
+        // Both carry the same old Date as UID 101.
+        mailbox
+            .inbox
+            .insert(0, meta("inbox:77:102", "late", "222222"));
+        mailbox.junk.push(meta("junk:77:102", "junk", "333333"));
+    }
+    for role in ["inbox", "junk"] {
+        let fid = w
+            .store
+            .get_folder_by_remote_id(w.account, role)
+            .unwrap()
+            .unwrap()
+            .id;
+        let page = w
+            .engine
+            .folder_page(
+                w.account,
+                fid,
+                20,
+                NOW,
+                crate::sync::history::FolderRequest::Restart,
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.inserted, 1);
+        assert_eq!(page.notices.len(), usize::from(role == "inbox"));
+    }
+    let checks = w.store.due_rule_checks(NOW, 10).unwrap();
+    assert_eq!(checks.len(), 2);
+    for item in checks {
+        w.store
+            .finish_rule_check(item.message_id, None, |_| unreachable!(), NOW)
+            .unwrap();
+    }
+    let poll = w.check().await;
+    assert!(poll.ok && poll.new_messages == 0 && poll.new_message_notices.is_empty());
+    assert!(w.store.due_rule_checks(NOW, 10).unwrap().is_empty());
 }
 
 #[tokio::test]

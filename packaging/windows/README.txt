@@ -6,9 +6,10 @@ Outlook Desktop v{{VERSION}} (Windows x64)
 - Giải nén toàn bộ tệp trong gói zip vào một thư mục cố định (ví dụ: C:\Apps\OutlookDesktop).
 - Nhấp đúp vào outlook-desktop.exe để khởi chạy ứng dụng.
 - Giữ outlook-mcp.exe nằm cùng thư mục với outlook-desktop.exe.
-- Cập nhật từ bản cũ: đóng ứng dụng (và ứng dụng AI đang dùng MCP), rồi chép đè các
-  tệp mới. Dữ liệu nằm ở thư mục riêng (mục 5) nên không bị ghi đè.
-- Phím tắt chính: Ctrl+K (Bảng lệnh nhanh), Ctrl+F (Tìm kiếm), Ctrl+R (Kiểm tra hộp thư).
+- Trước khi cập nhật, đóng ứng dụng và các công cụ đang dùng MCP hoặc mở cơ sở dữ
+  liệu. Làm theo mục 5 để sao lưu trước khi thay các tệp chương trình.
+- Phím tắt chính gồm Ctrl+K (Bảng lệnh nhanh), Ctrl+F (Lọc hoặc tìm kiếm),
+  Ctrl+Shift+F (Tìm thư của tài khoản đang đọc) và Ctrl+R (Kiểm tra hộp thư).
 
 2. Lưu ý Windows SmartScreen (bản chưa ký mã)
 ---------------------------------------------
@@ -53,6 +54,12 @@ gửi trả lời, qua outlook-mcp.exe. Không có cổng mạng nào được m
     %LOCALAPPDATA%\OutlookDesktop\mailbox.db
     %LOCALAPPDATA%\OutlookDesktop\vault.dpapi
 - Không chia sẻ thư mục này với người khác.
+- Ứng dụng không tự sao lưu. Khi đã đóng hết các phiên, sao chép mailbox.db,
+  mailbox.db-wal, mailbox.db-shm, mailbox.db-journal (nếu có) và vault.dpapi vào
+  một thư mục riêng được bảo vệ. Nếu dùng --db, sao lưu tệp đó cùng các tệp phụ
+  và giữ vault.dpapi tại vị trí mặc định. Dùng lại cùng máy và hồ sơ Windows.
+- Khi phục hồi, đóng mọi phiên, giữ riêng bộ tệp hiện tại rồi khôi phục cả bộ
+  đã sao lưu vào vị trí cũ. Không ghép tệp WAL từ các lần sao lưu khác nhau.
 
 6. Tải bản cập nhật
 -------------------
