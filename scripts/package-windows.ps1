@@ -73,10 +73,17 @@ try {
 
     # Checked before the long build.
     $Bun = if ($env:BUN) { $env:BUN } else { "bun" }
-    foreach ($tool in @("cargo", "node", "npm.cmd", $Bun)) {
+    foreach ($tool in @("rustup", "cargo", "node", "npm.cmd", $Bun)) {
         if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) {
             throw "Required tool not found: $tool"
         }
+    }
+    # A release is built by the Cargo of the rustup toolchain, not by a replacement
+    # on PATH: huacnlee/cargo ignores CARGO_TARGET_DIR and prunes .\target.
+    $env:PATH = "$(Split-Path (Invoke-Native 'rustup' @('which', 'cargo')));$env:PATH"
+    $foundCargo = "$(Invoke-Native 'cargo' @('-V'))".Trim()
+    if ($foundCargo -match 'huacnlee/cargo') {
+        throw "The Cargo of the rustup toolchain is required, found $foundCargo"
     }
     $foundBun = "$(Invoke-Native $Bun @('--version'))".Trim()
     if ($foundBun -ne $BunVersion) {
